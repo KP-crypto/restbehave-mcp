@@ -1,0 +1,14 @@
+{
+  "servers": {
+    "restbehave": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "restbehave-mcp@latest"
+      ],
+      "env": {
+        "RESTBEHAVE_WORKSPACE": "${workspaceFolder}"
+      }
+    }
+  }
+}
