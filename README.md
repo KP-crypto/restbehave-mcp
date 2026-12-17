@@ -1,0 +1,287 @@
+# RESTBehave MCP
+
+**REST API testing and Python Behave BDD automation using natural-language prompts.**
+
+Version 0.1.4 | Author: Ketan Puranik | MIT License
+
+Generate and execute API tests from OpenAPI, Swagger or your own requirements. Use traditional Given/When/Then feature files, reusable Python steps, request chaining, datasets and JSON, HTML or Excel reports.
+
+## Getting started with VS Code
+
+### 1. Install prerequisites
+
+Install Python 3.10+, [uv](https://docs.astral.sh/uv/getting-started/installation/), VS Code and GitHub Copilot with custom agent support.
+
+### 2. Create a project
+
+Open a terminal:
+
+```sh
+mkdir my-api-automation
+cd my-api-automation
+code .
+```
+
+### 3. Install RESTBehave
+
+For the production PyPI release, run in your project terminal:
+
+```sh
+uvx --from restbehave-mcp@latest restbehave-install --apply
+```
+
+Install from the official Python Package Index (PyPI).
+
+The installer preserves existing MCP entries and customized agents. Omit `--apply` to preview changes.
+
+### 4. Check your project structure
+
+For a new workspace, installation creates:
+
+```text
+my-api-automation/
+├── .vscode/
+│   └── mcp.json
+└── .github/
+    └── agents/
+        ├── behave-framework-developer.agent.md
+        └── failure-analysis.agent.md
+```
+
+### 5. Configure and start the MCP server
+
+Open .vscode/mcp.json. The production configuration is:
+
+```json
+{
+  "servers": {
+    "restbehave": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["restbehave-mcp@latest"],
+      "env": {
+        "RESTBEHAVE_WORKSPACE": "${workspaceFolder}",
+        "RESTBEHAVE_ALLOWED_ORIGINS": "https://api.example.com"
+      }
+    }
+  }
+}
+```
+
+The installer sets the workspace automatically; add your approved API origins yourself (comma-separated, without paths). Replace the illustrative origin with your actual approved test origin. Start the server using VS Code's MCP controls.
+
+### 6. Select your agent
+
+Open GitHub Copilot Chat. In the agent dropdown, select **Behave Framework Developer**.
+
+### 7. Attach your API documentation
+
+Attach an OpenAPI 3.x or Swagger 2.0 JSON/YAML file in Copilot Chat. Alternatively, provide the endpoint, request body and expected outcomes in your prompt. Use approved, non-sensitive documentation only.
+
+### 8. Enter a prompt
+
+> Analyze the attached API specification. Generate positive, negative and boundary test scenarios. Create a traditional Python Behave framework with feature files and reusable step definitions. Ask me to confirm missing test data and expected outcomes.
+
+Press Enter. Review the proposed scenarios, fixtures and expected statuses before approving generation. Do not assume undocumented outcomes.
+
+### 9. Review the generated project
+
+A generated framework may look like this (feature names and step files depend on your request):
+
+```text
+my-api-automation/
+├── .vscode/
+│   └── mcp.json
+├── .github/
+│   └── agents/
+│       ├── behave-framework-developer.agent.md
+│       └── failure-analysis.agent.md
+├── features/
+│   ├── customer_api.feature
+│   ├── environment.py
+│   └── steps/
+│       ├── api_steps.py
+│       └── detailed_api_steps.py
+├── config/
+├── utils/
+├── test_data/
+├── reports/
+├── .env.example
+├── .gitignore
+├── behave.ini
+├── requirements.txt
+└── README.md
+```
+
+Example feature:
+
+```gherkin
+Feature: Customer API
+  Scenario: Read customer
+    Given the request URL is "https://api.example.com/customers/1001"
+    When I send a GET request
+    Then the response status code should be 200
+    And the JSON field "/id" should equal 1001
+```
+
+Generated tests do not require a runtime JSON test plan or an LLM to execute.
+
+### 10. Configure and execute tests
+
+The generator creates the supporting directories and a local project README. The feature names and step modules depend on the selected generation workflow; initialize the framework before creating scenarios. Empty supporting directories contain .gitkeep files.
+
+| Path | Purpose |
+|---|---|
+| features/environment.py | Loads local environment variables before Behave execution |
+| features/steps/ | Reusable Python step definitions |
+| config/ | Optional customer environment configuration |
+| utils/ | Optional reusable helpers |
+| test_data/ | Optional non-sensitive test fixtures |
+| reports/ | Suggested location for execution reports |
+| .env.example | Safe configuration template |
+| .env | Customer-created local settings and credentials |
+| .gitignore | Excludes local secrets and generated files |
+| requirements.txt | Version-matched runtime dependencies |
+| behave.ini | Behave configuration |
+| README.md | Local project execution guide |
+
+Create a virtual environment:
+
+```sh
+python -m venv .venv
+```
+
+Activate it using `.venv\Scripts\activate.bat` on Windows CMD or `source .venv/bin/activate` on macOS/Linux. Install dependencies:
+
+```sh
+python -m pip install -r requirements.txt
+```
+
+Copy .env.example to .env using `copy .env.example .env` on Windows CMD or `cp .env.example .env` on macOS/Linux. Edit .env locally:
+
+```dotenv
+RESTBEHAVE_ALLOWED_ORIGINS=https://api.example.com
+RESTBEHAVE_ALLOW_MUTATIONS=0
+# Corporate proxy (optional): set one of these only if your network requires it
+# RESTBEHAVE_PROXY=http://proxy.example.com:8080
+# RESTBEHAVE_TRUST_ENV=1
+# RESTBEHAVE_CA_BUNDLE=/path/to/corporate-ca.pem
+API_USERNAME=
+API_TOKEN=
+```
+
+Replace the illustrative origin with approved API origins. Set credentials locally only when needed. The generated before_all hook loads .env from the project root using python-dotenv, without overriding existing process environment variables or interpolating values. Detailed scenarios reference environment variable names (for example auth_type=bearer and secret_env=API_TOKEN), never credential values. Basic authentication also uses username_env. The MCP server itself uses the environment configured in mcp.json; .env is loaded by the generated Behave hook, not by MCP startup. Configure MCP credentials through your trusted client environment.
+
+Never commit .env or share its contents with an agent. Existing customer files, including hooks, requirements and ignore rules, are preserved; review them and merge missing settings manually. In particular, ensure .env is ignored before entering credentials. The optional directories are not automatically populated with customer-specific data or utilities.
+
+Run a dry run, then execute only after approving the target and requests:
+
+```sh
+python -m behave --dry-run features
+python -m behave features
+```
+
+
+
+> Dry-run the generated Behave scenarios first. After my approval, execute them against my approved test environment and generate an HTML execution report.
+
+Review the dry run and approve live execution. Mutating requests require explicit approval and RESTBEHAVE_ALLOW_MUTATIONS=1. For independent terminal execution, create and activate a virtual environment, then run `python -m pip install -r requirements.txt`. The generated manifest pins RESTBehave to the generator version and declares Behave; RESTBehave installs its transitive dependencies. Existing manifests are preserved and must be reviewed for missing or conflicting dependencies. Configure approved origins and workspace, then run `python -m behave features`.
+
+### 11. Analyze failures
+
+Select **Failure Analysis** from the Copilot agent dropdown. Provide sanitized execution results and enter:
+
+> Analyze the failed scenarios, distinguish confirmed causes from hypotheses, and recommend corrective actions.
+
+This agent analyzes evidence; it does not automatically change application code.
+
+## Supported platforms — version 0.1.4
+
+| Platform | MCP server | Bundled custom agents |
+|---|---|---|
+| GitHub Copilot in VS Code | Designed for this integration | Yes |
+| Claude Code, OpenAI Codex, other MCP clients | Requires compatible stdio configuration; not validated | No |
+
+Custom agents are provided exclusively for GitHub Copilot in VS Code. The MCP server and generated Behave tests are not inherently dependent on Copilot. Manual Copilot QA was approved by the project owner on December 16, 2026.
+
+## Scope and architecture
+
+The stdio MCP server exposes HTTP, validation, specification planning, Behave generation, execution and reporting tools. Generated Behave tests use the Python package independently of an LLM. JSON request and response payloads only; empty responses support status checks. XML/SOAP, multipart, file uploads, forms, raw text and Postman are unsupported. OpenAPI 3.x and Swagger 2.0 documents may be JSON or YAML.
+
+## Example prompts
+
+- Send a GET request and validate status 200 and a JSON field.
+- Capture the customer ID from a POST response and reuse it in a GET request, with explicit mutation approval.
+- Generate a Scenario Outline with reviewed positive and negative datasets.
+- Analyze my sanitized failed Behave results.
+
+## Tool catalog
+
+Required parameters are shown first; optional parameters follow in parentheses.
+
+| Tool | Parameters |
+|---|---|
+| send_request | method, url (headers, params, body, auth_type, username_env, secret_env, auth_header, timeout, dry_run, allow_mutations) |
+| get_request | url (headers, params, dry_run) |
+| post_request, put_request, patch_request | url (body, headers, dry_run, allow_mutations) |
+| delete_request | url (headers, dry_run, allow_mutations) |
+| validate_status_code | actual, expected |
+| validate_json_value | body, pointer, expected |
+| extract_response_value | body, pointer |
+| validate_json_schema | body, schema |
+| initialize_framework | workspace |
+| create_scenario | workspace, filename, feature, scenario, method, url, status, assertions |
+| run_behave | workspace (tags, dry_run, timeout) |
+| generate_report | results (format) |
+| run_api_plan | steps (variables, dry_run, allow_mutations) |
+| run_api_dataset | steps, cases (dry_run, allow_mutations) |
+| inspect_api_document, plan_api_document | content |
+| create_plan_feature | workspace, name, steps (variables, allow_mutations, cases) |
+| create_catalog_feature | workspace, content, scenario_id, name, steps (variables, allow_mutations) |
+
+For example, validate_json_value with body {"id":1001}, pointer "/id", expected 1001 checks a numeric value. generate_report accepts explicit named test outcomes and renders JSON, HTML or base64 XLSX. Use non-sensitive names.
+
+## Workflows
+
+Provide approved specification content to inspect_api_document and plan_api_document. Review the scenario catalog and supply explicit fixtures and expected statuses before create_catalog_feature. For custom requirements, ask the developer agent to construct a reviewed ordered plan, with explicit extraction mappings using JSON Pointer and variables for later steps. Use run_api_plan or run_api_dataset in dry-run mode first; datasets use independent variable mappings. Use create_plan_feature for standalone execution. Generated feature files contain executable Given/When/Then steps and reusable Python step definitions; no runtime JSON plan file is required. For a Scenario Outline, supply cases such as [{"name":"valid","variables":{"id":1001},"statuses":[200]}], with one status per step and no separate variables argument. Literal custom headers are supported by direct requests but are not persisted in generated detailed features. Do not infer missing assertions or authorize mutations implicitly.
+
+A simple generated feature:
+
+```gherkin
+Feature: Customer API
+  Scenario: Read customer
+    Given the request URL is "https://api.example.com/customers/1001"
+    When I send a GET request
+    Then the response status code should be 200
+    And the JSON field "/id" should equal 1001
+```
+
+The reusable generated step pattern:
+
+```python
+from behave import then
+from restbehave.validation import json_pointer, check
+import json
+
+@then('the JSON field "{pointer}" should equal {expected}')
+def value_step(context, pointer, expected):
+    assert context.response.get("body_format", "json") == "json"
+    assert check(json_pointer(context.response["body"], pointer),
+                 json.loads(expected))["passed"]
+```
+
+For independent execution, install dependencies with `python -m pip install -r requirements.txt` and run `python -m behave features` after configuring authorized targets. The example URL is illustrative, not a live test target.
+
+## Authentication and safety
+
+Use auth_type none, basic, bearer, api_key or custom; supply environment variable names through username_env and secret_env, not credential values. Custom headers use auth_header. Query parameters use params; supply reviewed path values in the URL. Dry runs do not send requests. Set RESTBEHAVE_ALLOWED_ORIGINS to a comma-separated list of approved origins (for example https://api.example.com, without paths). Set RESTBEHAVE_WORKSPACE to the exact approved workspace root. Live mutations require explicit approval and RESTBEHAVE_ALLOW_MUTATIONS=1. TLS verification is enabled, redirects disabled, response reads bounded to 2 MB. Ambient proxy and netrc configuration are not used by default. If your network requires a proxy, set RESTBEHAVE_PROXY to the proxy URL, or set RESTBEHAVE_TRUST_ENV=1 to honour HTTP_PROXY, HTTPS_PROXY and NO_PROXY from the environment; RESTBEHAVE_NO_PROXY lists hosts that bypass an explicit proxy. If the proxy re-signs TLS with an internal CA, set RESTBEHAVE_CA_BUNDLE to that CA bundle (or REQUESTS_CA_BUNDLE with RESTBEHAVE_TRUST_ENV=1); TLS verification itself always stays enabled. Proxy credentials, if any, belong only in your local environment, never in committed files. Redaction is not a guarantee of confidentiality; only use approved test data and trusted workspace code. Never commit credentials.
+
+
+
+## Troubleshooting and upgrades
+
+Check Python, uvx, package availability, workspace permissions and approved origins if startup or execution fails. Restart the MCP server after configuration changes. Installer reruns preserve customized agents and existing server entries; review upgrades manually.
+
+## License
+
+MIT License. Copyright (c) 2026 Ketan Puranik. See [LICENSE](LICENSE).
