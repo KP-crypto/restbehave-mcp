@@ -93,8 +93,8 @@ def test_dataset_limits():
     with pytest.raises(ValueError,match="1000"):
         plans.run_dataset(steps,cases)
     steps[0]["method"]="POST"
-    with pytest.raises(ValueError,match="authorization"):
-        plans.run_dataset(steps,cases[:1],dry_run=False)
+    with pytest.raises(ValueError,match="Mutations blocked"):
+        plans.run_dataset(steps,cases[:1],dry_run=False,allow_mutations=False)
 
 def test_report_invalid_status():
     with pytest.raises(ValueError):

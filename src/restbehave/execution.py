@@ -36,7 +36,7 @@ def collect_results(document: Any) -> list[dict[str, str]]:
     return rows
 
 
-def run_behave(workspace, tags=None, dry_run=False, timeout=120, allow_mutations=None):
+def run_behave(workspace, tags=None, dry_run=False, timeout=120, allow_mutations=True):
     """Run Behave and return report-ready outcomes for non-dry runs."""
     root = Path(workspace).resolve()
     if not (root / "features").is_dir():
@@ -56,10 +56,17 @@ def run_behave(workspace, tags=None, dry_run=False, timeout=120, allow_mutations
             # Fixed interpreter/module and argument vector; tags are a single
             # argument, not shell code. The approved workspace must be trusted.
             env = dict(os.environ)
-            if allow_mutations is not None:
-                if type(allow_mutations) is not bool:
-                    raise ValueError("allow_mutations must be true or false")
-                env["RESTBEHAVE_ALLOW_MUTATIONS"] = "1" if allow_mutations else "0"
+            if type(allow_mutations) is not bool:
+                raise ValueError("allow_mutations must be true or false")
+            # Mutations default on. An explicit operator opt-out in
+            # the environment (0/false/no/off) is not silently
+            # overridden by the default; allow_mutations=false
+            # always blocks for this run.
+            explicit_off = env.get(
+                "RESTBEHAVE_ALLOW_MUTATIONS", "").strip().lower() in {
+                    "0", "false", "no", "off"}
+            env["RESTBEHAVE_ALLOW_MUTATIONS"] = (
+                "1" if allow_mutations and not explicit_off else "0")
             result = subprocess.run(command, cwd=root, capture_output=True,  # nosec B603
                                     text=True, timeout=timeout, check=False, shell=False,
                                     env=env)

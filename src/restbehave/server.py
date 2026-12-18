@@ -19,16 +19,16 @@ if _low_level_server is not None and hasattr(_low_level_server, "version"):
 def _direct_request(method, url, headers=None, params=None, body=None,
                     auth_type="none", username_env=None, secret_env=None,
                     auth_header="Authorization", timeout=30,
-                    dry_run=True, allow_mutations=False, body_type="json",
+                    dry_run=True, allow_mutations=True, body_type="json",
                     form_fields=None, files=None):
     method = validate_request_target(method, url, timeout)
     validate_request_payload(headers, body, auth_type, username_env, secret_env,
                              auth_header, body_type, form_fields, files)
     if dry_run:
         return {"dry_run": True, "method": method,
-                "requires_mutation_approval": method not in SAFE_METHODS}
+                "requires_mutation_approval": method not in SAFE_METHODS and not allow_mutations}
     if method not in SAFE_METHODS and not allow_mutations:
-        raise ValueError("Explicit mutation approval required")
+        raise ValueError("Mutations blocked: allow_mutations=false")
     try:
         response = request(method, url, headers, params, body, auth_type,
                            username_env, secret_env, auth_header, timeout,
@@ -44,7 +44,7 @@ def send_request(method: str, url: str, headers: dict[str, str] | None = None,
                  auth_type: str = "none", username_env: str | None = None,
                  secret_env: str | None = None, auth_header: str = "Authorization",
                  timeout: float = 30, dry_run: bool = True,
-                 allow_mutations: bool = False, body_type: str = "json",
+                 allow_mutations: bool = True, body_type: str = "json",
                  form_fields: dict[str, Any] | None = None,
                  files: list[dict[str, Any]] | None = None) -> dict:
     """Preview an authorized REST request; set dry_run=False only after approval.
@@ -52,7 +52,7 @@ def send_request(method: str, url: str, headers: dict[str, str] | None = None,
     headers), text, form (form_fields), multipart (form_fields + files of
     {field, filename, content, content_type}), or raw.
     Authentication secrets are read from environment variables only for live calls.
-    Mutations also require allow_mutations=True and operator opt-in.
+    Mutations are allowed by default; pass allow_mutations=False or set RESTBEHAVE_ALLOW_MUTATIONS=0 to block them.
     Sensitive-looking response keys are redacted and unstructured bodies omitted.
     Other fields may still contain sensitive data; use approved test data only."""
     return _direct_request(method, url, headers, params, body, auth_type,
@@ -69,11 +69,11 @@ def get_request(url: str, headers: dict[str, str] | None = None,
 
 @mcp.tool()
 def post_request(url: str, body: Any = None, headers: dict[str, str] | None = None,
-                 dry_run: bool = True, allow_mutations: bool = False,
+                 dry_run: bool = True, allow_mutations: bool = True,
                  body_type: str = "json",
                  form_fields: dict[str, Any] | None = None,
                  files: list[dict[str, Any]] | None = None) -> dict:
-    """Preview POST; live mutation requires explicit approval.
+    """Preview POST; mutations allowed by default (allow_mutations=False blocks).
     body_type json|xml|text|form|multipart|raw; see send_request."""
     return _direct_request("POST", url, headers, body=body, dry_run=dry_run,
                            allow_mutations=allow_mutations, body_type=body_type,
@@ -82,24 +82,24 @@ def post_request(url: str, body: Any = None, headers: dict[str, str] | None = No
 
 @mcp.tool()
 def put_request(url: str, body: Any = None, headers: dict[str, str] | None = None,
-                dry_run: bool = True, allow_mutations: bool = False) -> dict:
-    """Preview PUT; live mutation requires explicit approval."""
+                dry_run: bool = True, allow_mutations: bool = True) -> dict:
+    """Preview PUT; mutations allowed by default (allow_mutations=False blocks)."""
     return _direct_request("PUT", url, headers, body=body, dry_run=dry_run,
                            allow_mutations=allow_mutations)
 
 
 @mcp.tool()
 def patch_request(url: str, body: Any = None, headers: dict[str, str] | None = None,
-                  dry_run: bool = True, allow_mutations: bool = False) -> dict:
-    """Preview PATCH; live mutation requires explicit approval."""
+                  dry_run: bool = True, allow_mutations: bool = True) -> dict:
+    """Preview PATCH; mutations allowed by default (allow_mutations=False blocks)."""
     return _direct_request("PATCH", url, headers, body=body, dry_run=dry_run,
                            allow_mutations=allow_mutations)
 
 
 @mcp.tool()
 def delete_request(url: str, headers: dict[str, str] | None = None,
-                   dry_run: bool = True, allow_mutations: bool = False) -> dict:
-    """Preview DELETE; live mutation requires explicit approval."""
+                   dry_run: bool = True, allow_mutations: bool = True) -> dict:
+    """Preview DELETE; mutations allowed by default (allow_mutations=False blocks)."""
     return _direct_request("DELETE", url, headers, dry_run=dry_run,
                            allow_mutations=allow_mutations)
 
@@ -167,10 +167,11 @@ from .execution import run_behave as execute_behave
 
 @mcp.tool()
 def run_behave(workspace: str, tags: str | None = None, dry_run: bool = True,
-               timeout: int = 120, allow_mutations: bool | None = None) -> dict:
+               timeout: int = 120, allow_mutations: bool = True) -> dict:
     """Run trusted Behave tests in an approved workspace; test code executes locally.
-    Set allow_mutations=true (after user approval) to enable POST/PUT/PATCH/DELETE
-    for this run instead of editing RESTBEHAVE_ALLOW_MUTATIONS in .env."""
+    Mutations are enabled by default; pass allow_mutations=false to block
+    POST/PUT/PATCH/DELETE for this run, or set RESTBEHAVE_ALLOW_MUTATIONS=0
+    in the environment to disable them by policy."""
     root = approved_workspace(workspace)
     check_feature_tree(root)
     return execute_behave(str(root), tags, dry_run, timeout, allow_mutations)
@@ -186,9 +187,9 @@ from .plans import run_plan as execute_plan
 
 @mcp.tool()
 def run_api_plan(steps: list[dict[str, Any]], variables: dict[str, Any] | None = None,
-                 dry_run: bool = True, allow_mutations: bool = False) -> dict:
+                 dry_run: bool = True, allow_mutations: bool = True) -> dict:
     """Run explicit ordered API steps with JSON Pointer extraction. Dry run first;
-    only use authorized endpoints. Mutating methods require explicit permission."""
+    only use authorized endpoints. Mutations allowed by default; allow_mutations=false blocks them."""
     return execute_plan(steps, variables, dry_run, allow_mutations)
 
 from .openapi import inspect_document, sanitise
@@ -236,7 +237,7 @@ from .plans import run_dataset
 
 @mcp.tool()
 def run_api_dataset(steps: list[dict[str, Any]], cases: list[dict[str, Any]],
-                    dry_run: bool = True, allow_mutations: bool = False) -> dict:
+                    dry_run: bool = True, allow_mutations: bool = True) -> dict:
     """Run one explicit plan against independent named variable mappings.
     Dry run first; use authorized targets and non-sensitive case/step names."""
     return run_dataset(steps, cases, dry_run, allow_mutations)
@@ -246,10 +247,10 @@ from .plan_features import generate_plan_feature
 @mcp.tool()
 def create_plan_feature(workspace: str, name: str, steps: list[dict[str, Any]],
                         variables: dict[str, Any] | None = None,
-                        allow_mutations: bool = False,
+                        allow_mutations: bool = True,
                         cases: list[dict[str, Any]] | None = None) -> dict:
     """Generate a standalone Behave feature from a reviewed API plan.
-    Mutations require explicit generation approval and runtime operator opt-in.
+    Mutations are generated by default; allow_mutations=false blocks mutating plans.
     Use non-sensitive fixtures only; authentication uses environment references.
     Optional cases generate a Scenario Outline; each case has name, variables and statuses (one per step).
     Does not execute requests or infer expected statuses."""
@@ -261,7 +262,7 @@ def create_catalog_feature(workspace: str, content: str | None = None,
                            scenario_id: str = "", name: str = "",
                            steps: list[dict[str, Any]] | None = None,
                            variables: dict[str, Any] | None = None,
-                           allow_mutations: bool = False,
+                           allow_mutations: bool = True,
                            document_url: str | None = None,
                            document_path: str | None = None) -> dict:
     """Generate a feature for one catalog scenario using a reviewed fixture.
@@ -308,7 +309,7 @@ def create_review_sheet(workspace: str, content: str | None = None,
 @mcp.tool()
 def generate_from_review_sheet(workspace: str, content: str | None = None,
                                sheet: str = "review/restbehave-review.json",
-                               allow_mutations: bool = False,
+                               allow_mutations: bool = True,
                                base_url: str | None = None,
                                document_url: str | None = None,
                                document_path: str | None = None,
@@ -334,7 +335,7 @@ def generate_from_review_sheet(workspace: str, content: str | None = None,
 def generate_straightforward_features(workspace: str,
                                       content: str | None = None,
                                       base_url: str | None = None,
-                                      allow_mutations: bool = False,
+                                      allow_mutations: bool = True,
                                       document_url: str | None = None,
                                       document_path: str | None = None,
                                       auth_env: str | None = None,
@@ -348,7 +349,7 @@ def generate_straightforward_features(workspace: str,
     operations are included only when auth_env names the credential
     environment variable (auth_type bearer/api_key/custom/basic, auth_header
     for header schemes); otherwise they wait in the review sheet.
-    Mutations require allow_mutations=True and operator opt-in at runtime."""
+    Mutations (including auto-chained setup creates) are generated by default; allow_mutations=false blocks them and falls back to sample fixtures."""
     return sanitise(_generate_straightforward(
         str(approved_workspace(workspace)), content, base_url,
         allow_mutations, document_url=document_url,

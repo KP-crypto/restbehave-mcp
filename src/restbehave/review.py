@@ -253,7 +253,7 @@ def _request_schema(op):
         if isinstance(content, dict):
             for mime, entry in content.items():
                 kind = classify_media_type(mime)
-                if kind in {"json", "xml", "form", "multipart"} \
+                if kind in {"json", "xml", "form", "multipart", "text", "raw"} \
                         and isinstance(entry, dict):
                     return kind, entry.get("schema", {})
     for param in op.get("parameters", []):
@@ -278,6 +278,15 @@ def _op_context(op, auth):
     params = op.get("parameters", [])
     query = {p["name"]: _param_value(p) for p in params
              if p.get("in") == "query" and p.get("required")}
+    if op.get("method") in {"POST", "PUT", "PATCH"} \
+            and not op.get("request_body") \
+            and not op.get("form_data_parameters"):
+        # Form-style updates declare their fields as optional query
+        # parameters (Petstore updatePetWithForm name/status); the
+        # server still expects them, so synthesise them too.
+        for p in params:
+            if p.get("in") == "query":
+                query.setdefault(p["name"], _param_value(p))
     path_params = {}
     for placeholder in re.findall(r"\{([^}]+)\}", op.get("path", "")):
         param = next((p for p in params if p.get("in") == "path"
@@ -474,6 +483,332 @@ def _is_json_schema(scenario):
     # Swagger 2.0 response schemas carry no media type in the catalog.
     return mime == "swagger" or is_json_media_type(mime)
 
+# --- Auto data chaining -------------------------------------------------
+# When a straightforward operation needs a path/query/body identifier
+# and the document declares a POST that creates that resource, the
+# generated feature first creates the resource, extracts the returned
+# identifier with the existing capture machinery, and feeds it into
+# the target request instead of a fixed sample ID. Inference is
+# conservative: exact collection-prefix creators, matching field
+# names/types, documented 2xx creator responses, and auth fixtures
+# where required. Anything else falls back to sample fixtures and is
+# noted in the generation result.
+
+def _norm_name(name):
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+def _singular(segment):
+    text = _norm_name(segment)
+    if text.endswith("ies") and len(text) > 3:
+        return text[:-3] + "y"
+    if text.endswith("ses"):
+        return text[:-2]
+    if text.endswith("s") and not text.endswith("ss"):
+        return text[:-1]
+    return text
+
+
+def _schema_properties(schema, depth=0):
+    """Top-level properties of a schema, merging allOf branches."""
+    props = {}
+    if not isinstance(schema, dict) or depth > 5:
+        return props
+    if isinstance(schema.get("properties"), dict):
+        props.update(schema["properties"])
+    for key in ("allOf",):
+        for entry in schema.get(key, []) if isinstance(
+                schema.get(key), list) else []:
+            for name, prop in _schema_properties(entry, depth + 1).items():
+                props.setdefault(name, prop)
+    for key in ("anyOf", "oneOf"):
+        entries = schema.get(key)
+        if isinstance(entries, list) and entries:
+            for name, prop in _schema_properties(entries[0], depth + 1).items():
+                props.setdefault(name, prop)
+    return props
+
+
+def _creator_response(op):
+    """(status, json schema) for the creator's smallest documented 2xx."""
+    responses = op.get("responses") or {}
+    statuses = sorted(int(s) for s in responses
+                      if str(s).isdigit() and 200 <= int(s) < 300)
+    if not statuses:
+        return None, None
+    status = statuses[0]
+    response = responses.get(str(status), responses.get(status, {}))
+    if not isinstance(response, dict):
+        return status, {}
+    content = response.get("content")
+    if isinstance(content, dict):
+        for mime, entry in content.items():
+            if is_json_media_type(mime) and isinstance(entry, dict):
+                return status, entry.get("schema") or {}
+        return status, None  # 2xx but no JSON body to extract from
+    if isinstance(response.get("schema"), dict):  # Swagger 2.0
+        return status, response["schema"]
+    return status, {}
+
+
+def _find_response_field(schema, candidates):
+    """Locate a candidate field; return (pointer, field_schema)."""
+    if not isinstance(schema, dict):
+        return None, None
+    wanted = {_norm_name(c) for c in candidates if c}
+    props = _schema_properties(schema)
+    for name, prop in props.items():
+        if _norm_name(name) in wanted:
+            return "/" + name.replace("~", "~0").replace("/", "~1"), prop
+    for wrapper in ("data", "result", "item", "resource"):
+        inner = props.get(wrapper)
+        if isinstance(inner, dict):
+            pointer, prop = _find_response_field(inner, candidates)
+            if pointer:
+                return "/" + wrapper + pointer, prop
+    return None, None
+
+
+def _type_compatible(param, field_schema):
+    param_type = _param_schema(param).get("type") if param else None
+    field_type = field_schema.get("type") \
+        if isinstance(field_schema, dict) else None
+    if not param_type or not field_type:
+        return True
+    if param_type == field_type:
+        return True
+    return {param_type, field_type} <= {"integer", "number"}
+
+
+def _param_has_declared_value(param):
+    if not param:
+        return False
+    if "example" in param or param.get("examples"):
+        return True
+    schema = _param_schema(param)
+    return any(key in schema for key in ("example", "default", "enum"))
+
+
+def _context_for(key, ops, contexts, auth):
+    if key not in contexts:
+        contexts[key] = _op_context(ops.get(key, {}), auth)
+    return contexts[key]
+
+
+def _creator_binding(creator_key, creator_op, placeholder, param,
+                     ops, contexts, auth, resource_hint=None):
+    """Binding for one identifier from a creator operation, or None.
+
+    Returns (binding, extract) where binding is {"var": name} for an
+    extracted response field or {"literal_field": field} when the
+    identifier is the value we send in the create fixture (e.g. a
+    username the create response does not echo).
+    """
+    if _requires_auth(creator_op) and not auth:
+        return None
+    status, schema = _creator_response(creator_op)
+    if status is None:
+        return None
+    base = re.sub(r"(?i)(id|uuid|guid)$", "", placeholder) or placeholder
+    if _norm_name(placeholder) in {"username", "name", "slug", "email"}:
+        # A username placeholder must not bind to a numeric id field
+        # the create response happens to carry.
+        candidates = [placeholder, "username", "name", "slug", "email"]
+    else:
+        candidates = [placeholder, "id", base + "Id", base + "_id"]
+        if resource_hint:
+            candidates += [resource_hint + "Id", resource_hint + "_id"]
+    var = "chained_" + re.sub(r"[^A-Za-z0-9_]", "_", placeholder)
+    if schema:
+        pointer, field_schema = _find_response_field(schema, candidates)
+        if pointer and _type_compatible(param, field_schema):
+            return {"var": var}, {var: pointer}, status
+    ctx = _context_for(creator_key, ops, contexts, auth)
+    fixture = ctx["fixture"] if isinstance(ctx["fixture"], dict) else {}
+    form = ctx["form_fields"] or {}
+    wanted = {_norm_name(c) for c in candidates}
+    for source in (fixture, form):
+        for field in source:
+            if _norm_name(field) in wanted:
+                return {"literal_field": field}, {}, status
+    return None
+
+
+def _chain_template(op, ops, contexts, auth, post_by_resource,
+                    visited=frozenset()):
+    """Compact auto-chain template for one operation, or None.
+
+    {"steps": [creator step templates in execution order],
+     "bindings": {path placeholder: binding},
+     "query_bindings": {query param: binding},
+     "body_bindings": {body field: binding},
+     "notes": [fallback explanations]}
+    Creator step templates carry their own bindings for their
+    placeholders, so nested resources chain recursively.
+    """
+    key = (op["method"], op["path"])
+    if key in visited:
+        return None
+    visited = visited | {key}
+    params = {(p.get("in"), p.get("name")): p
+              for p in op.get("parameters", []) if isinstance(p, dict)}
+    segments = [s for s in op["path"].split("/") if s]
+    steps, step_index = [], {}
+    bindings, query_bindings, body_bindings, notes = {}, {}, {}, []
+
+    def add_creator(creator_key):
+        """Append creator (and its own setup) once; return its index."""
+        if creator_key in step_index:
+            return step_index[creator_key]
+        creator_op = ops[creator_key]
+        sub = _chain_template(creator_op, ops, contexts, auth,
+                              post_by_resource, visited)
+        if sub:
+            for sub_step in sub["steps"]:
+                sub_key = (sub_step["method"], sub_step["path"])
+                if sub_key not in step_index:
+                    step_index[sub_key] = len(steps)
+                    steps.append(sub_step)
+        status, _schema = _creator_response(creator_op)
+        step = {"method": creator_key[0], "path": creator_key[1],
+                "expected_status": status, "extract": {},
+                "bindings": sub["bindings"] if sub else {},
+                "query_bindings": sub["query_bindings"] if sub else {},
+                "body_bindings": sub["body_bindings"] if sub else {}}
+        step_index[creator_key] = len(steps)
+        steps.append(step)
+        return step_index[creator_key]
+
+    def bind(creator_key, placeholder, param, resource_hint=None):
+        found = _creator_binding(creator_key, ops[creator_key],
+                                 placeholder, param, ops, contexts,
+                                 auth, resource_hint)
+        if not found:
+            return None
+        binding, extract, _status = found
+        index = add_creator(creator_key)
+        steps[index]["extract"].update(extract)
+        binding = {**binding, "step": index}
+        if "literal_field" in binding:
+            binding = {"literal_from": {"step": index,
+                                        "field": binding["literal_field"]}}
+        return binding
+
+    # Path placeholders: POST to the collection prefix creates it.
+    for idx, segment in enumerate(segments):
+        match = re.fullmatch(r"\{([^}]+)\}", segment)
+        if not match or idx == 0:
+            continue
+        placeholder = match.group(1)
+        param = params.get(("path", placeholder))
+        if _param_has_declared_value(param):
+            notes.append(f"{placeholder}: declared example/enum kept, "
+                         "no auto-chain")
+            continue
+        collection = "/" + "/".join(segments[:idx])
+        creator_key = ("POST", collection)
+        if creator_key not in ops or creator_key == key:
+            # Plural/singular collection variants, e.g. POST /pets
+            # for GET /pet/{id} is not assumed; only exact prefix or
+            # a trailing-s variant of the same prefix.
+            variants = [collection + "s",
+                        collection[:-1] if collection.endswith("s")
+                        else collection]
+            creator_key = next((("POST", v) for v in variants
+                                if ("POST", v) in ops
+                                and ("POST", v) != key), None)
+        binding = bind(creator_key, placeholder, param,
+                       _singular(segments[idx - 1])) if creator_key else None
+        if binding:
+            bindings[placeholder] = binding
+        else:
+            notes.append(f"{placeholder}: no create operation or ID "
+                         "field identified; sample fixture used")
+
+    # Required query parameters that name a resource identifier, or
+    # credentials created by a sibling POST (login-style).
+    ctx = _context_for(key, ops, contexts, auth)
+    query_names = list(ctx["params"])
+    for (location, name) in params:
+        # Optional identifier/credential query params are worth
+        # chaining too (login-style username/password, ?petId=...):
+        # sending the created value beats omitting it.
+        if location == "query" and name not in query_names and (
+                _norm_name(name) in {"username", "password", "email"}
+                or _norm_name(name).endswith("id")):
+            query_names.append(name)
+    for name in query_names:
+        param = params.get(("query", name))
+        if _param_has_declared_value(param):
+            continue
+        norm = _norm_name(name)
+        creator_key = None
+        if norm.endswith("id") and len(norm) > 2:
+            resource = _singular(name[:-2] if name.lower().endswith("id")
+                                 else name)
+            candidates = post_by_resource.get(resource, [])
+            if len(candidates) == 1:
+                creator_key = candidates[0]
+        elif norm in {"username", "email", "slug"} and segments:
+            candidate = ("POST", "/" + segments[0])
+            if candidate in ops and candidate != key:
+                creator_key = candidate
+        if creator_key and creator_key != key:
+            binding = bind(creator_key, name, param)
+            if binding:
+                query_bindings[name] = binding
+        if name not in query_bindings and segments:
+            # Query field that is a field of the created resource
+            # (form-style name/status): send the created value so it
+            # stays valid for the resource (e.g. status=available,
+            # not a generic sample the response schema rejects).
+            for end in range(len(segments), 0, -1):
+                candidate = ("POST", "/" + "/".join(segments[:end]))
+                if candidate not in ops or candidate == key:
+                    continue
+                creator_ctx = _context_for(candidate, ops, contexts,
+                                           auth)
+                fixture = creator_ctx["fixture"]
+                if isinstance(fixture, dict) and name in fixture and \
+                        isinstance(fixture[name],
+                                   (str, int, float, bool)):
+                    index = add_creator(candidate)
+                    query_bindings[name] = {"literal_from": {
+                        "step": index, "field": name}}
+                    break
+    # Login-style password: take it from the same create fixture that
+    # supplied the username, so the pair actually matches.
+    if "username" in query_bindings and "password" in query_names \
+            and "password" not in query_bindings:
+        binding = query_bindings["username"]
+        step_index = (binding.get("literal_from") or {}).get(
+            "step", binding.get("step"))
+        if step_index is not None:
+            query_bindings["password"] = {"literal_from": {
+                "step": step_index, "field": "password"}}
+
+    # PUT/PATCH on a collection whose body carries the identifier:
+    # create first, then update the created resource.
+    if op["method"] in {"PUT", "PATCH"} and not bindings:
+        fixture = ctx["fixture"] if isinstance(ctx["fixture"], dict) else {}
+        creator_key = ("POST", op["path"])
+        if creator_key in ops and creator_key != key:
+            for field in fixture:
+                if _norm_name(field) in {"id", "username", "slug"}:
+                    binding = bind(creator_key, field, None,
+                                   _singular(segments[-1]) if segments
+                                   else None)
+                    if binding:
+                        body_bindings[field] = binding
+                    break
+
+    if not steps:
+        return {"steps": [], "bindings": {}, "query_bindings": {},
+                "body_bindings": {}, "notes": notes} if notes else None
+    return {"steps": steps, "bindings": bindings,
+            "query_bindings": query_bindings,
+            "body_bindings": body_bindings, "notes": notes}
+
 
 def _build_rows(content=None, document_url=None, document_path=None,
                 auth=None):
@@ -484,6 +819,14 @@ def _build_rows(content=None, document_url=None, document_path=None,
     catalog = _plan(inventory)
     ops = {(op["method"], op["path"]): op for op in inventory["operations"]}
     contexts = {}
+    post_by_resource = {}
+    for (method, path) in ops:
+        if method == "POST":
+            segments = [s for s in path.split("/") if s]
+            if segments and not segments[-1].startswith("{"):
+                post_by_resource.setdefault(
+                    _singular(segments[-1]), []).append((method, path))
+    chain_cache = {}
     title = (doc.get("info") or {}).get("title", "API") \
         if isinstance(doc.get("info"), dict) else "API"
     spec_hash = hashlib.sha256(
@@ -522,8 +865,13 @@ def _build_rows(content=None, document_url=None, document_path=None,
             description += (" — requires authentication: supply auth_env "
                             "to generate directly, or approve here and "
                             "add credentials")
+        if key not in chain_cache:
+            chain_cache[key] = _chain_template(
+                op, ops, contexts, auth, post_by_resource) if op else None
+        chain = chain_cache[key]
         row = {
             "id": scenario["id"], "method": key[0], "path": key[1],
+            "location": location, "scenario_name": scenario["name"],
             "operation_id": scenario["source"].get("operation_id"),
             "category": category, "description": description,
             "body_type": ctx["body_type"], "fixture": fixture,
@@ -548,6 +896,8 @@ def _build_rows(content=None, document_url=None, document_path=None,
                 row["duplicate_media"] = True
         if ctx["auth"]:
             row.update(ctx["auth"])
+        if chain:
+            row["chain"] = chain
         rows.append(row)
     # One schema scenario per operation+status, preferring
     # application/json, in whichever bucket the row lands.
@@ -570,7 +920,8 @@ def _build_rows(content=None, document_url=None, document_path=None,
         del row["_known"]
     return {"title": title, "spec_hash": spec_hash,
             "base_url": _base_url(inventory, doc),
-            "known": known, "review": review, "catalog": catalog}
+            "known": known, "review": review, "catalog": catalog,
+            "ops": ops, "contexts": contexts, "auth": auth}
 
 
 def _path_value(value):
@@ -581,11 +932,14 @@ def _path_value(value):
     return quote(text, safe="")
 
 
-def _step_for_row(row, base, status):
+def _step_for_row(row, base, status, raw_path_params=None):
     path_params = row.get("path_params") or {}
+    raw_path_params = raw_path_params or {}
     url = base + re.sub(
         r"\{([^}]+)\}",
-        lambda match: _path_value(path_params.get(match.group(1), "1")),
+        lambda match: raw_path_params.get(
+            match.group(1),
+            _path_value(path_params.get(match.group(1), "1"))),
         row["path"])
     step = {"name": f"{row['method']} {row['path']}", "method": row["method"],
             "url": url, "expected_status": status, "assertions": {}}
@@ -603,8 +957,8 @@ def _step_for_row(row, base, status):
             step["form_fields"] = {k: v for k, v in row["fixture"].items()
                                    if isinstance(v, (str, int, float, bool))} \
                 if isinstance(row["fixture"], dict) else {}
-        elif row["body_type"] == "xml":
-            step["body_type"] = "xml"
+        elif row["body_type"] in {"xml", "text", "raw"}:
+            step["body_type"] = row["body_type"]
             step["body"] = row["fixture"] if isinstance(row["fixture"], str) \
                 else json.dumps(row["fixture"])
         else:
@@ -619,9 +973,140 @@ def _step_for_row(row, base, status):
         step["response_schema"] = trim_response_schema(row["response_schema"])
     return step
 
+def _uniqueify_fixture(fixture, token, offset=0):
+    """Make create fixtures unique per scenario on shared servers."""
+    if not isinstance(fixture, dict):
+        return fixture
+    fixture = copy.deepcopy(fixture)
+    for field, value in list(fixture.items()):
+        norm = _norm_name(field)
+        # Integer IDs keep the fixture value: fake/demo APIs often
+        # do not persist creates, so the extracted ID must be one
+        # that already exists in their dataset (usually the sample).
+        if norm == "username" and isinstance(value, str):
+            fixture[field] = f"{value}_{token}"
+        elif norm == "email" and isinstance(value, str) and "@" in value:
+            local, _, domain = value.partition("@")
+            fixture[field] = f"{local}+{token}@{domain}"
+        elif norm == "slug" and isinstance(value, str):
+            fixture[field] = f"{value}-{token}"
+    return fixture
+
+
+def _binding_value(binding, setup_rows):
+    if "var" in binding:
+        return "${" + binding["var"] + "}"
+    literal = binding.get("literal_from") or {}
+    row = setup_rows[literal["step"]]
+    for source in (row.get("fixture"), row.get("form_fields")):
+        if isinstance(source, dict) and literal["field"] in source:
+            return copy.deepcopy(source[literal["field"]])
+    return None
+
+
+def _steps_for_row(row, base, status, ops=None, contexts=None,
+                   auth=None, allow_mutations=True):
+    """Target step, preceded by auto-chained create setup steps.
+
+    Falls back to the single sample-fixture step when chaining is
+    unavailable or mutations are explicitly blocked.
+    """
+    chain = row.get("chain") or {}
+    if not allow_mutations or not chain.get("steps") or ops is None:
+        return [_step_for_row(row, base, status)]
+    contexts = contexts if contexts is not None else {}
+    token = hashlib.sha256(
+        f"{row['id']}:{row['method']}:{row['path']}".encode()
+    ).hexdigest()[:6]
+    # A mutation scenario targeting a bound parameter/field must keep
+    # its mutated fixture, so that one binding is dropped.
+    mutated = _field_label({"name": row.get("scenario_name", "")}) \
+        if row.get("scenario_name") else None
+    setup_rows, steps = [], []
+    for index, template in enumerate(chain["steps"]):
+        key = (template["method"], template["path"])
+        ctx = _context_for(key, ops, contexts, auth)
+        setup_row = {
+            "method": key[0], "path": key[1],
+            "body_type": ctx["body_type"],
+            "fixture": _uniqueify_fixture(ctx["fixture"], token, index),
+            "params": dict(ctx["params"]) or None,
+            "path_params": dict(ctx["path_params"]),
+            "form_fields": (_uniqueify_fixture(ctx["form_fields"],
+                                               token, index)
+                            if ctx["form_fields"] else None),
+        }
+        if ctx["auth"]:
+            setup_row.update(ctx["auth"])
+        setup_rows.append(setup_row)
+    for index, template in enumerate(chain["steps"]):
+        setup_row = setup_rows[index]
+        raw = {}
+        for placeholder, binding in (template.get("bindings")
+                                     or {}).items():
+            value = _binding_value(binding, setup_rows)
+            if value is not None:
+                raw[placeholder] = str(value)
+        step = _step_for_row(setup_row, base,
+                             template["expected_status"],
+                             raw_path_params=raw)
+        step["name"] = f"setup {template['method']} {template['path']}"
+        if any(s["name"] == step["name"] for s in steps):
+            step["name"] += f" #{index + 1}"
+        # Query/body bindings on the setup step itself.
+        for name, binding in (template.get("query_bindings")
+                              or {}).items():
+            value = _binding_value(binding, setup_rows)
+            if value is not None:
+                step.setdefault("params", {})[name] = value
+        for field, binding in (template.get("body_bindings")
+                               or {}).items():
+            value = _binding_value(binding, setup_rows)
+            if value is not None and isinstance(step.get("body"), dict):
+                step["body"] = {**step["body"], field: value}
+        if template.get("extract"):
+            step["extract"] = dict(template["extract"])
+        steps.append(step)
+    raw, params_override, body_override = {}, {}, {}
+    skip = set()
+    if row.get("category") in {"type", "enum", "boundary",
+                               "required", "optional"}:
+        # The mutated field is named in the description only loosely;
+        # scenario_name (when present) is authoritative.
+        if mutated:
+            skip.add(mutated)
+    for placeholder, binding in (chain.get("bindings") or {}).items():
+        if placeholder in skip:
+            continue
+        value = _binding_value(binding, setup_rows)
+        if value is not None:
+            raw[placeholder] = str(value)
+    for name, binding in (chain.get("query_bindings") or {}).items():
+        if name in skip:
+            continue
+        value = _binding_value(binding, setup_rows)
+        if value is not None:
+            params_override[name] = value
+    for field, binding in (chain.get("body_bindings") or {}).items():
+        if field in skip:
+            continue
+        value = _binding_value(binding, setup_rows)
+        if value is not None:
+            body_override[field] = value
+    target = _step_for_row(row, base, status, raw_path_params=raw)
+    if params_override:
+        target["params"] = {**(target.get("params") or {}),
+                            **params_override}
+    if body_override and isinstance(target.get("body"), dict):
+        target["body"] = {**target["body"], **body_override}
+    if target["name"] in {s["name"] for s in steps}:
+        target["name"] += " (target)"
+    steps.append(target)
+    return steps
+
 
 def generate_straightforward_features(workspace, content=None, base_url=None,
-                                      allow_mutations=False,
+                                      allow_mutations=True,
                                       document_url=None, document_path=None,
                                       auth_env=None, auth_type="bearer",
                                       auth_header="Authorization",
@@ -646,11 +1131,22 @@ def generate_straightforward_features(workspace, content=None, base_url=None,
         raise ValueError("base_url is required when the spec declares no server")
     items = [{"scenario_id": row["id"],
               "name": "auto_" + row["id"].lower().replace("-", "_"),
-              "steps": [_step_for_row(row, base, row["expected_status"])]}
+              "steps": _steps_for_row(row, base, row["expected_status"],
+                                      built["ops"], built["contexts"],
+                                      auth, allow_mutations)}
              for row in known]
     result = generate_catalog_features(str(root), items, built["catalog"],
                                        built["spec_hash"], allow_mutations)
+    chained = sum(1 for item in items if len(item["steps"]) > 1)
+    fallbacks = sorted({note for row in known
+                        for note in (row.get("chain") or {}).get(
+                            "notes", [])})
+    if not allow_mutations and any(
+            (row.get("chain") or {}).get("steps") for row in known):
+        fallbacks.append("auto-chain setup creates skipped: "
+                         "allow_mutations=false; sample fixtures used")
     return {**result, "base_url": base or None, "review": len(review),
+            "chained": chained, "chain_fallbacks": fallbacks,
             "requires_auth": sum(1 for row in review
                                  if row.get("requires_auth")
                                  and row["category"] in {"positive", "schema"})}
@@ -793,7 +1289,7 @@ def _group_approvals(groups, rows):
 
 def generate_from_review_sheet(workspace, content=None,
                                sheet="review/restbehave-review.json",
-                               allow_mutations=False, base_url=None,
+                               allow_mutations=True, base_url=None,
                                document_url=None, document_path=None,
                                auth_env=None, auth_type="bearer",
                                auth_header="Authorization",
@@ -828,7 +1324,11 @@ def generate_from_review_sheet(workspace, content=None,
         raise ValueError("base_url is required when the spec declares no server")
     auth = _auth_config(auth_env, auth_type, auth_header,
                         username_env)
-    catalog = _plan(_inspect(parse_document(text), base_doc))
+    inventory = _inspect(parse_document(text), base_doc)
+    catalog = _plan(inventory)
+    ops = {(op["method"], op["path"]): op
+           for op in inventory["operations"]}
+    contexts = {}
     items, skipped, invalid = [], 0, []
     for row in sidecar["rows"]:
         if row["id"] not in approved:
@@ -843,9 +1343,12 @@ def generate_from_review_sheet(workspace, content=None,
         items.append({
             "scenario_id": row["id"],
             "name": "review_" + row["id"].lower().replace("-", "_"),
-            "steps": [_step_for_row(row, base, status)]})
+            "steps": _steps_for_row(row, base, status, ops, contexts,
+                                    auth, allow_mutations)})
     result = generate_catalog_features(str(root), items, catalog,
                                        spec_hash, allow_mutations)
     return {"created": result["created"], "generated": result["generated"],
             "skipped": skipped, "invalid": invalid + result["invalid"],
-            "approved": len(approved)}
+            "approved": len(approved),
+            "chained": sum(1 for item in items
+                           if len(item["steps"]) > 1)}

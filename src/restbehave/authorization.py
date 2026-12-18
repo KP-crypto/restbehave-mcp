@@ -1,4 +1,9 @@
-"""Fail-closed HTTP target policy configured by the local operator."""
+"""HTTP target policy configured by the local operator.
+
+Origins are fail-closed (explicit allowlist). Mutations are allowed
+by default; only an explicit RESTBEHAVE_ALLOW_MUTATIONS=0/false/no/off
+disables them.
+"""
 import os
 from urllib.parse import urlsplit
 
@@ -21,8 +26,20 @@ def origin(url):
     return parsed.scheme, host, port
 
 
+MUTATIONS_OFF_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def mutations_enabled():
+    """Mutations default on; explicit 0/false/no/off disables them."""
+    return os.environ.get("RESTBEHAVE_ALLOW_MUTATIONS", "").strip().lower() not in MUTATIONS_OFF_VALUES
+
+
 def authorize_target(method, url):
-    """Require explicit operator-configured origins and separate mutation opt-in."""
+    """Require explicit operator-configured origins.
+
+    Mutations (POST/PUT/PATCH/DELETE) are on by default; an explicit
+    RESTBEHAVE_ALLOW_MUTATIONS of 0/false/no/off turns them off.
+    """
     target = origin(url)
     entries = os.environ.get("RESTBEHAVE_ALLOWED_ORIGINS", "").split(",")
     allowed = set()
@@ -36,5 +53,5 @@ def authorize_target(method, url):
         allowed.add(origin(entry))
     if target not in allowed:
         raise PermissionError("Target origin is not authorized")
-    if method.upper() not in SAFE_METHODS and os.environ.get("RESTBEHAVE_ALLOW_MUTATIONS", "").strip().lower() not in {"1", "true", "yes"}:
-        raise PermissionError("HTTP mutations are disabled by operator policy")
+    if method.upper() not in SAFE_METHODS and not mutations_enabled():
+        raise PermissionError("HTTP mutations are disabled by operator policy (RESTBEHAVE_ALLOW_MUTATIONS is explicitly off)")

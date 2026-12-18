@@ -47,7 +47,7 @@ def is_xml_media_type(value: object) -> bool:
 
 
 def classify_media_type(value: object) -> str:
-    """Return json|xml|text|form|multipart|unsupported for a Content-Type."""
+    """Return json|xml|text|form|multipart|raw|unsupported."""
     media = _media(value)
     if not media or "*" in media:
         return "unsupported"
@@ -61,6 +61,8 @@ def classify_media_type(value: object) -> str:
         return "multipart"
     if media.startswith("text/"):
         return "text"
+    if media == "application/octet-stream":
+        return "raw"
     return "unsupported"
 
 

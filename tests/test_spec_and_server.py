@@ -96,7 +96,7 @@ def test_walk_invalid():
     ("Valid",[step()],{"cases":[{}]}),
     ("Valid",[step()],{"cases":[{"name":"bad name","variables":{},"statuses":[200]}]}),
     ("Valid",[step()],{"cases":[{"name":"x","variables":[],"statuses":[200]}]}),
-    ("Valid",[step()],{"allow_mutations":1}),("Valid",[step(method="POST")],{}),
+    ("Valid",[step()],{"allow_mutations":1}),("Valid",[step(method="POST")],{"allow_mutations":False}),
     ("Valid",[step(headers={"X":"x"})],{}),
     ("Valid",[step(body="<x>")],{"cases":[{"name":"x","variables":{},"statuses":[200]}]}),
     ("Valid",[step()],{"cases":[{"name":"x","variables":{"a":"<x>"},"statuses":[200]}]})])
@@ -136,7 +136,7 @@ def test_server_tools(tmp_path,monkeypatch):
     for fn,method in [(server.get_request,"GET"),(server.post_request,"POST"),(server.put_request,"PUT"),(server.patch_request,"PATCH"),(server.delete_request,"DELETE")]:
         assert fn(URL)["method"]==method
     with pytest.raises(ValueError):
-        server.post_request(URL,dry_run=False)
+        server.post_request(URL,dry_run=False,allow_mutations=False)
     mock=Mock(return_value={"status_code":200,"headers":{},"body":{"token":"secret"},"elapsed_ms":1})
     monkeypatch.setattr(server,"request",mock)
     assert server.send_request("GET",URL,dry_run=False)["body"]["token"]=="[REDACTED]"
@@ -151,7 +151,7 @@ def test_server_tools(tmp_path,monkeypatch):
     execute=Mock(return_value={"passed":True})
     monkeypatch.setattr(server,"execute_behave",execute)
     assert server.run_behave(str(tmp_path))["passed"]
-    execute.assert_called_once_with(str(tmp_path),None,True,120,None)
+    execute.assert_called_once_with(str(tmp_path),None,True,120,True)
     assert json.loads(server.generate_report([{"name":"read","status":"passed"}]))["passed"]==1
     assert server.run_api_plan([step()])["planned_steps"]==1
     assert server.run_api_dataset([step()],[{"name":"x","variables":{}}])["planned_cases"]==1

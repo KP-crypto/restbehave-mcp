@@ -21,8 +21,11 @@ def test_policy(monkeypatch):
     authorization.authorize_target("get", URL)
     with pytest.raises(PermissionError):
         authorization.authorize_target("GET", "https://other.test")
-    with pytest.raises(PermissionError):
-        authorization.authorize_target("POST", URL)
+    authorization.authorize_target("POST", URL)  # default on
+    for off in ("0", "false", "no", "off"):
+        monkeypatch.setenv("RESTBEHAVE_ALLOW_MUTATIONS", off)
+        with pytest.raises(PermissionError):
+            authorization.authorize_target("POST", URL)
     monkeypatch.setenv("RESTBEHAVE_ALLOW_MUTATIONS", "1")
     authorization.authorize_target("POST", URL)
     monkeypatch.setenv("RESTBEHAVE_ALLOWED_ORIGINS", URL)
@@ -158,7 +161,7 @@ def test_plan_execution(monkeypatch):
     request.side_effect = RuntimeError("secret")
     assert plans.run_plan(steps,dry_run=False)["results"][0]["error_type"] == "RuntimeError"
     with pytest.raises(ValueError):
-        plans.run_plan([step(method="POST")],dry_run=False)
+        plans.run_plan([step(method="POST")],dry_run=False,allow_mutations=False)
 
 @pytest.mark.parametrize("cases", [[],[{}],[{"name":"","variables":{}}],[{"name":"a","variables":[]}],[{"name":"a","variables":{"bad-key":1}}],[{"name":"a","variables":{}},{"name":"a","variables":{}}]])
 def test_dataset_invalid(cases):

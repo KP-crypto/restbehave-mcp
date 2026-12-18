@@ -18,9 +18,9 @@ from .workspace import workspace_path
 from .framework_dependencies import ensure_requirements
 from .framework_layout import ensure_layout
 
-STEP_SOURCE = "import json\nfrom behave import given, when, then\nfrom restbehave.http import APIClient\nfrom restbehave.plans import substitute\nfrom restbehave.authorization import SAFE_METHODS\nfrom restbehave.validation import json_pointer, check, prepare_schema\n\n@given('API variables are {value}')\ndef variables(context, value):\n    context.api_variables = json.loads(value)\n    context.api_mutations = False\n\n@given('mutating API requests are approved')\ndef approve(context):\n    context.api_mutations = True\n\n@given('the API request URL is {value}')\ndef url(context, value):\n    context.api_request = {\"url\": json.loads(value)}\n\n@given('the API option {field} is {value}')\ndef request_field(context, field, value):\n    if field not in {\"params\", \"body\", \"body_type\", \"form_fields\", \"files\", \"timeout\", \"auth_type\", \"username_env\", \"secret_env\", \"auth_header\"}:\n        raise ValueError(\"Unsupported request field\")\n    context.api_request[field] = json.loads(value)\n\n@when('I execute the API {method} request')\ndef execute(context, method):\n    if method not in SAFE_METHODS and not context.api_mutations:\n        raise ValueError(\"Mutation approval required\")\n    args = {key: substitute(value, context.api_variables) if key not in {\"auth_type\", \"username_env\", \"secret_env\", \"auth_header\"} else value\n            for key, value in context.api_request.items()}\n    if not hasattr(context, \"api_client\"):\n        context.api_client = APIClient()\n        context.add_cleanup(context.api_client.__exit__, None, None, None)\n    context.api_response = context.api_client.request(method=method, **args)\n\n@then('the API response status should be {status:d}')\ndef status(context, status):\n    assert context.api_response[\"status_code\"] == status, \"Unexpected HTTP status\"\n\n@then('the API JSON assertion is {value}')\ndef assertion(context, value):\n    pointer, expected = json.loads(value)\n    assert context.api_response.get(\"body_format\", \"json\") in {\"json\", \"xml\"}\n    assert check(json_pointer(context.api_response[\"body\"], pointer), substitute(expected, context.api_variables))[\"passed\"], \"JSON assertion failed\"\n\n@then('the API response schema is {value}')\ndef schema(context, value):\n    assert context.api_response.get(\"body_format\", \"json\") == \"json\"\n    assert prepare_schema(json.loads(value)).is_valid(context.api_response[\"body\"]), \"Schema validation failed\"\n\n@then('I capture API response value {value}')\ndef capture(context, value):\n    name, pointer = json.loads(value)\n    assert context.api_response.get(\"body_format\", \"json\") in {\"json\", \"xml\"}\n    context.api_variables[name] = json_pointer(context.api_response[\"body\"], pointer)\n"
+STEP_SOURCE = "import json\nfrom behave import given, when, then\nfrom restbehave.http import APIClient\nfrom restbehave.plans import substitute\nfrom restbehave.authorization import SAFE_METHODS\nfrom restbehave.validation import json_pointer, check, prepare_schema\n\n@given('API variables are {value}')\ndef variables(context, value):\n    context.api_variables = json.loads(value)\n    context.api_mutations = True\n\n@given('mutating API requests are approved')\ndef approve(context):\n    context.api_mutations = True\n\n@given('the API request URL is {value}')\ndef url(context, value):\n    context.api_request = {\"url\": json.loads(value)}\n\n@given('the API option {field} is {value}')\ndef request_field(context, field, value):\n    if field not in {\"params\", \"body\", \"body_type\", \"form_fields\", \"files\", \"timeout\", \"auth_type\", \"username_env\", \"secret_env\", \"auth_header\"}:\n        raise ValueError(\"Unsupported request field\")\n    context.api_request[field] = json.loads(value)\n\n@when('I execute the API {method} request')\ndef execute(context, method):\n    if method not in SAFE_METHODS and not context.api_mutations:\n        raise ValueError(\"Mutations blocked: allow_mutations=false\")\n    args = {key: substitute(value, context.api_variables) if key not in {\"auth_type\", \"username_env\", \"secret_env\", \"auth_header\"} else value\n            for key, value in context.api_request.items()}\n    if not hasattr(context, \"api_client\"):\n        context.api_client = APIClient()\n        context.add_cleanup(context.api_client.__exit__, None, None, None)\n    context.api_response = context.api_client.request(method=method, **args)\n\n@then('the API response status should be {status:d}')\ndef status(context, status):\n    assert context.api_response[\"status_code\"] == status, \"Unexpected HTTP status\"\n\n@then('the API JSON assertion is {value}')\ndef assertion(context, value):\n    pointer, expected = json.loads(value)\n    assert context.api_response.get(\"body_format\", \"json\") in {\"json\", \"xml\"}\n    assert check(json_pointer(context.api_response[\"body\"], pointer), substitute(expected, context.api_variables))[\"passed\"], \"JSON assertion failed\"\n\n@then('the API response schema is {value}')\ndef schema(context, value):\n    assert context.api_response.get(\"body_format\", \"json\") == \"json\"\n    assert prepare_schema(json.loads(value)).is_valid(context.api_response[\"body\"]), \"Schema validation failed\"\n\n@then('I capture API response value {value}')\ndef capture(context, value):\n    name, pointer = json.loads(value)\n    assert context.api_response.get(\"body_format\", \"json\") in {\"json\", \"xml\"}\n    context.api_variables[name] = json_pointer(context.api_response[\"body\"], pointer)\n"
 
-def _feature_files(name, steps, variables=None, allow_mutations=False,
+def _feature_files(name, steps, variables=None, allow_mutations=True,
                    trace=None, cases=None, schema_cache=None):
     """Validate one plan and return {relative path: file text}."""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", name):
@@ -45,9 +45,9 @@ def _feature_files(name, steps, variables=None, allow_mutations=False,
                 raise ValueError("Provide variables and one status per step")
             run_plan([{**step, "expected_status": status} for step, status in zip(steps, case["statuses"])], case["variables"], dry_run=True, schema_cache=schema_cache)
     if type(allow_mutations) is not bool:
-        raise ValueError("Mutation approval must be boolean")
+        raise ValueError("allow_mutations must be boolean")
     if any(step["method"] not in SAFE_METHODS for step in steps) and not allow_mutations:
-        raise ValueError("Generated mutating plans require explicit approval")
+        raise ValueError("Mutations blocked: allow_mutations=false")
     if any(step.get("headers") for step in steps):
         raise ValueError("Use environment-backed authentication; literal headers are not persisted")
     def encode(value):
@@ -128,7 +128,7 @@ def _write_files(root, files):
 
 
 def generate_plan_feature(workspace, name, steps, variables=None,
-                          allow_mutations=False, trace=None, cases=None):
+                          allow_mutations=True, trace=None, cases=None):
     """Generate standalone detailed Gherkin from explicitly reviewed inputs."""
     files = _feature_files(name, steps, variables, allow_mutations,
                            trace, cases)
@@ -177,7 +177,7 @@ def _trace(scenario, scenario_id, spec_hash):
 
 def generate_catalog_feature(workspace, content=None, scenario_id=None,
                              name=None, steps=None, variables=None,
-                             allow_mutations=False, document_url=None,
+                             allow_mutations=True, document_url=None,
                              document_path=None, catalog=None,
                              spec_hash=None):
     """Bind a reviewed fixture to one deterministic specification scenario.
@@ -197,7 +197,7 @@ def generate_catalog_feature(workspace, content=None, scenario_id=None,
 
 
 def generate_catalog_features(workspace, items, catalog, spec_hash,
-                              allow_mutations=False):
+                              allow_mutations=True):
     """Generate many catalog features against a precomputed catalog.
 
     ``items`` is a list of {"scenario_id", "name", "steps"} mappings.

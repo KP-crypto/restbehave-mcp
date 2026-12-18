@@ -62,7 +62,7 @@ def _preflight_step(step, state, available):
     )
 
 
-def run_plan(steps, variables=None, dry_run=True, allow_mutations=False,
+def run_plan(steps, variables=None, dry_run=True, allow_mutations=True,
              schema_cache=None):
     """Validate plan structure, then execute sequentially, stopping on failure."""
     if not isinstance(steps, list) or not 1 <= len(steps) <= 100:
@@ -111,7 +111,7 @@ def run_plan(steps, variables=None, dry_run=True, allow_mutations=False,
             available.add(key)
             known_state.pop(key, None)
         if not dry_run and method not in SAFE_METHODS and not allow_mutations:
-            raise ValueError("Mutating methods require explicit authorization")
+            raise ValueError("Mutations blocked: allow_mutations=false")
     if dry_run:
         return {"dry_run": True, "passed": None, "results": [],
                 "planned_steps": len(steps)}
@@ -159,7 +159,7 @@ def run_plan(steps, variables=None, dry_run=True, allow_mutations=False,
     return {"dry_run": False, "passed": all(row["status"] == "passed" for row in rows),
             "results": rows}
 
-def run_dataset(steps, cases, dry_run=True, allow_mutations=False):
+def run_dataset(steps, cases, dry_run=True, allow_mutations=True):
     """Execute independent named variable sets against the same explicit plan."""
     if not isinstance(cases, list) or not 1 <= len(cases) <= 100:
         raise ValueError("Provide 1 to 100 data cases")
@@ -183,7 +183,7 @@ def run_dataset(steps, cases, dry_run=True, allow_mutations=False):
     if not dry_run and not allow_mutations and any(
         step["method"] not in SAFE_METHODS for step in steps
     ):
-        raise ValueError("Mutating methods require explicit authorization")
+        raise ValueError("Mutations blocked: allow_mutations=false")
     if dry_run:
         return {"dry_run": True, "passed": None, "results": [],
                 "planned_cases": len(cases), "planned_steps": len(steps) * len(cases)}
