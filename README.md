@@ -2,7 +2,7 @@
 
 **REST API testing and Python Behave BDD automation using natural-language prompts.**
 
-Version 0.2.2 | Author: Ketan Puranik | MIT License
+Version 0.2.3 | Author: Ketan Puranik | MIT License
 
 Generate and execute API tests from OpenAPI, Swagger or your own requirements. Use traditional Given/When/Then feature files, reusable Python steps, request chaining, datasets and JSON, HTML or Excel reports.
 
@@ -76,7 +76,7 @@ Open GitHub Copilot Chat. In the agent dropdown, select **Behave Framework Devel
 
 ### 7. Attach your API documentation
 
-Attach an OpenAPI 3.x or Swagger 2.0 JSON/YAML file in Copilot Chat. Alternatively, provide the endpoint, request body and expected outcomes in your prompt. Use approved, non-sensitive documentation only.
+Attach an OpenAPI 3.x or Swagger 2.0 JSON/YAML file in Copilot Chat, or give the agent the document URL or local file path (preferred for large or multi-file specifications — see "Document sources" below). Alternatively, provide the endpoint, request body and expected outcomes in your prompt. Use approved, non-sensitive documentation only.
 
 ### 8. Enter a prompt
 
@@ -195,7 +195,7 @@ Select **Failure Analysis** from the Copilot agent dropdown. Provide sanitized e
 
 This agent analyzes evidence; it does not automatically change application code.
 
-## Supported platforms — version 0.2.2
+## Supported platforms — version 0.2.3
 
 | Platform | MCP server | Bundled custom agents |
 |---|---|---|
@@ -238,11 +238,26 @@ File upload example (plan step):
  "expected_status": 200}
 ```
 
-## Everything in the document is built; review sheet adds the extra cases
+## Document sources: content, URL or local file
 
-Whatever the OpenAPI/Swagger document declares, RESTBehave builds it: positive and schema scenarios are written into feature files, executed, and reported pass/fail. No review needed — the document itself declares the expected outcome. Call `generate_straightforward_features`, then run them (dry-run first, live with approval).
+Every document tool (`inspect_api_document`, `plan_api_document`, `create_review_sheet`, `generate_straightforward_features`, `generate_from_review_sheet`, `create_catalog_feature`) accepts exactly one source:
 
-The review sheet is only for **extra** test cases beyond the document — boundary and negative scenarios (type, required, optional, enum, boundary, auth, status) where the document does not say what the API should do. Negative expected statuses are never invented:
+- `content` — the document text inline (up to 20 MB);
+- `document_url` — an http/https URL fetched by the server (size-capped while streaming, honouring `RESTBEHAVE_PROXY` / `RESTBEHAVE_TRUST_ENV` / `RESTBEHAVE_CA_BUNDLE` like API requests);
+- `document_path` — a local file path.
+
+Prefer `document_url` or `document_path` for large specifications and for **multi-file** specifications: external `$ref` values (for example `./paths/users.yaml#/get` or `../schemas.yaml#/User`) resolve relative to the URL or file, with caching and a limit of 50 external files. Local references are confined to the root document's directory tree. Inline `content` has no base, so external references in it are reported as one clear issue telling you to pass a URL or path instead of hundreds of cryptic failures. `inspect_api_document` returns a summary (`title`, `operation_count`, `methods`) alongside the operations and issues.
+
+## Straightforward scenarios run directly; review sheet adds the extra cases
+
+Declared **2xx positive and 2xx schema** scenarios are straightforward: the document itself declares the expected outcome, so RESTBehave writes them into feature files, executes them, and reports pass/fail with no review needed. Call `generate_straightforward_features`, then run them (dry-run first, live with approval). Required query parameters, path parameters (by example, enum, type and format — `/user/{username}` becomes `/user/testuser`, an integer id becomes `1`, values are URL-quoted) and required `formData` fields are synthesised into the generated steps.
+
+Two kinds of declared scenarios wait in the review sheet instead, because generating them directly would assert an outcome the API will not produce:
+
+- **Auth-required operations** (a non-empty `security` requirement with no anonymous alternative) are straightforward only when you supply an auth fixture: pass `auth_env` naming the environment variable that holds the credential, plus `auth_type` (`bearer` by default, or `api_key`, `custom`, `basic`), `auth_header` for header schemes and `username_env` for basic auth. Only the variable names are written into feature files, never secret values. Without `auth_env`, those rows appear in the review sheet marked as requiring authentication.
+- **Error response schemas** (4xx/5xx, or any non-2xx status) describe error shapes; they go to the review sheet for confirmation before being asserted. Media types are de-duplicated preferring `application/json`.
+
+The review sheet also holds the **extra** test cases beyond the document — boundary and negative scenarios (type, required, optional, enum, boundary, auth, status) where the document does not say what the API should do. Negative expected statuses are never invented:
 
 1. Call `create_review_sheet` — writes `review/restbehave-review.md` + `.json` containing only those extra scenarios, grouped by operation with proposed fixtures and clearly labelled proposed statuses.
 2. If you want any of them covered, tick the approve box and confirm or update the expected result (or add a group line such as `approve: required=400, type=400`).
@@ -277,18 +292,18 @@ Required parameters are shown first; optional parameters follow in parentheses.
 | generate_report | results (format) |
 | run_api_plan | steps (variables, dry_run, allow_mutations) |
 | run_api_dataset | steps, cases (dry_run, allow_mutations) |
-| inspect_api_document, plan_api_document | content |
+| inspect_api_document, plan_api_document | (content, document_url, document_path — exactly one) |
 | create_plan_feature | workspace, name, steps (variables, allow_mutations, cases) |
-| create_catalog_feature | workspace, content, scenario_id, name, steps (variables, allow_mutations) |
-| generate_straightforward_features | workspace, content (base_url, allow_mutations) |
-| create_review_sheet | workspace, content (name, overwrite) |
-| generate_from_review_sheet | workspace, content (sheet, allow_mutations, base_url) |
+| create_catalog_feature | workspace, scenario_id, name, steps (content/document_url/document_path, variables, allow_mutations) |
+| generate_straightforward_features | workspace (content/document_url/document_path, base_url, allow_mutations, auth_env, auth_type, auth_header, username_env) |
+| create_review_sheet | workspace (content/document_url/document_path, name, overwrite, auth_env, auth_type, auth_header, username_env) |
+| generate_from_review_sheet | workspace (content/document_url/document_path, sheet, allow_mutations, base_url, auth_env, auth_type, auth_header, username_env) |
 
 For example, validate_json_value with body {"id":1001}, pointer "/id", expected 1001 checks a numeric value. generate_report accepts explicit named test outcomes and renders JSON, HTML or base64 XLSX. Use non-sensitive names.
 
 ## Workflows
 
-Provide approved specification content to inspect_api_document and plan_api_document, then generate_straightforward_features for straightforward scenarios, run them, and create_review_sheet for unknown-outcome scenarios, approving rows in the sheet before generate_from_review_sheet (or supply explicit fixtures and expected statuses before create_catalog_feature). For custom requirements, ask the developer agent to construct a reviewed ordered plan, with explicit extraction mappings using JSON Pointer and variables for later steps. Use run_api_plan or run_api_dataset in dry-run mode first; datasets use independent variable mappings. Use create_plan_feature for standalone execution. Generated feature files contain executable Given/When/Then steps and reusable Python step definitions; no runtime JSON plan file is required. For a Scenario Outline, supply cases such as [{"name":"valid","variables":{"id":1001},"statuses":[200]}], with one status per step and no separate variables argument. Literal custom headers are supported by direct requests but are not persisted in generated detailed features. Do not infer missing assertions or authorize mutations implicitly.
+Provide an approved specification to inspect_api_document and plan_api_document (inline content, document_url or document_path — exactly one), then generate_straightforward_features for straightforward 2xx scenarios (pass auth_env for auth-required operations), run them, and create_review_sheet for the remaining scenarios, approving rows in the sheet before generate_from_review_sheet with the same document source (or supply explicit fixtures and expected statuses before create_catalog_feature). For custom requirements, ask the developer agent to construct a reviewed ordered plan, with explicit extraction mappings using JSON Pointer and variables for later steps. Use run_api_plan or run_api_dataset in dry-run mode first; datasets use independent variable mappings. Use create_plan_feature for standalone execution. Generated feature files contain executable Given/When/Then steps and reusable Python step definitions; no runtime JSON plan file is required. For a Scenario Outline, supply cases such as [{"name":"valid","variables":{"id":1001},"statuses":[200]}], with one status per step and no separate variables argument. Literal custom headers are supported by direct requests but are not persisted in generated detailed features. Do not infer missing assertions or authorize mutations implicitly.
 
 A simple generated feature:
 
@@ -319,7 +334,7 @@ For independent execution, install dependencies with `python -m pip install -r r
 
 ## Authentication and safety
 
-Use auth_type none, basic, bearer, api_key or custom; supply environment variable names through username_env and secret_env, not credential values. Custom headers use auth_header. Query parameters use params; supply reviewed path values in the URL. Dry runs do not send requests. Set RESTBEHAVE_ALLOWED_ORIGINS to a comma-separated list of approved origins (for example https://api.example.com, without paths). Set RESTBEHAVE_WORKSPACE to the exact approved workspace root. Live mutations require explicit approval plus allow_mutations=true on run_behave, or RESTBEHAVE_ALLOW_MUTATIONS=1/true/yes in the environment. TLS verification is enabled, redirects disabled, response reads bounded to 2 MB. Ambient proxy and netrc configuration are not used by default. If your network requires a proxy, set RESTBEHAVE_PROXY to the proxy URL, or set RESTBEHAVE_TRUST_ENV=1 to honour HTTP_PROXY, HTTPS_PROXY and NO_PROXY from the environment; RESTBEHAVE_NO_PROXY lists hosts that bypass an explicit proxy. If the proxy re-signs TLS with an internal CA, set RESTBEHAVE_CA_BUNDLE to that CA bundle (or REQUESTS_CA_BUNDLE with RESTBEHAVE_TRUST_ENV=1); TLS verification itself always stays enabled. Proxy credentials, if any, belong only in your local environment, never in committed files. Redaction is not a guarantee of confidentiality; only use approved test data and trusted workspace code. Never commit credentials.
+Use auth_type none, basic, bearer, api_key or custom; supply environment variable names through username_env and secret_env, not credential values. Custom headers use auth_header. For generated straightforward/review features, auth_env (with auth_type, auth_header and username_env for basic auth) names the credential variable the same way. Query parameters use params; generated features synthesise required query/path/form fixtures from the specification, and reviewed plans supply path values in the URL. Dry runs do not send requests. Set RESTBEHAVE_ALLOWED_ORIGINS to a comma-separated list of approved origins (for example https://api.example.com, without paths). Set RESTBEHAVE_WORKSPACE to the exact approved workspace root. Live mutations require explicit approval plus allow_mutations=true on run_behave, or RESTBEHAVE_ALLOW_MUTATIONS=1/true/yes in the environment. TLS verification is enabled, redirects disabled, response reads bounded to 2 MB. Ambient proxy and netrc configuration are not used by default. If your network requires a proxy, set RESTBEHAVE_PROXY to the proxy URL, or set RESTBEHAVE_TRUST_ENV=1 to honour HTTP_PROXY, HTTPS_PROXY and NO_PROXY from the environment; RESTBEHAVE_NO_PROXY lists hosts that bypass an explicit proxy. If the proxy re-signs TLS with an internal CA, set RESTBEHAVE_CA_BUNDLE to that CA bundle (or REQUESTS_CA_BUNDLE with RESTBEHAVE_TRUST_ENV=1); TLS verification itself always stays enabled. Proxy credentials, if any, belong only in your local environment, never in committed files. Redaction is not a guarantee of confidentiality; only use approved test data and trusted workspace code. Never commit credentials.
 
 
 

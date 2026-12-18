@@ -1,5 +1,5 @@
 """Deterministic review catalog; never infer error status from a constraint."""
-from .openapi import inspect_document
+from .openapi import _inspect, load_document, parse_document
 
 def _boundary_candidates(schema, key):
     """Return bounded review candidates, not assertions or complete fixtures."""
@@ -84,9 +84,15 @@ def _walk_schema(schema, location, pointer, required, issues, context, depth=0):
         else:
             issues.append(f"{context}: unsupported array items at {pointer}")
 
-def plan_document(content: str) -> dict:
-    """Produce review-only scenarios with explicit traceability and unresolved expectations."""
-    inventory = inspect_document(content)
+def plan_document(content=None, document_url=None, document_path=None) -> dict:
+    """Produce review-only scenarios with explicit traceability and
+    unresolved expectations. Exactly one document source is accepted."""
+    text, base = load_document(content, document_url, document_path)
+    return _plan(_inspect(parse_document(text), base))
+
+
+def _plan(inventory) -> dict:
+    """Build the catalog from an existing inventory (no re-parse)."""
     catalog = []
     issues = list(inventory["issues"])
     for op in inventory["operations"]:

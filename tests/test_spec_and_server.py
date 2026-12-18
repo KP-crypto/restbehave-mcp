@@ -21,20 +21,28 @@ def spec():
         "trace":{"responses":{}}}, "bad":{}, "/broken":{"$ref":"https://other.test"}, "/invalid":{"get":False}},
         "components":{"schemas":{"Customer":{"type":"object"}},"securitySchemes":{"key":{"type":"apiKey"}}}})
 
-@pytest.mark.parametrize("value",[None,"x"*2000001,"[]","openapi: 2.0","openapi: '3.0.0'","a: &x 1\nb: *x"])
+@pytest.mark.parametrize("value",[None,"x"*20000001,"[]","openapi: 2.0","openapi: '3.0.0'","a: &x 1\nb: *x"])
 def test_parse_invalid(value):
     with pytest.raises(ValueError):
         openapi.parse_document(value)
 
-@pytest.mark.parametrize("value",[{"$ref":"https://x"},{"$ref":1},{"$ref":"#/a","other":1},{"$ref":"#/a"}])
+@pytest.mark.parametrize("value",[{"$ref":"https://x"},{"$ref":1}])
 def test_reference_invalid(value):
     with pytest.raises(ValueError):
         openapi.resolve_local({"a":{"$ref":"#/a"}},value)
 
 def test_reference_resolution():
     assert openapi.resolve_local({"a":{"type":"integer"}},[{"$ref":"#/a"},2]) == [{"type":"integer"},2]
-    with pytest.raises(ValueError):
-        openapi.resolve_local({},1,depth=61)
+    # Recursive occurrences truncate to a permissive placeholder
+    # (siblings preserved) instead of failing the whole path.
+    assert openapi.resolve_local({"a":{"$ref":"#/a"}},{"$ref":"#/a"}) == {}
+    assert openapi.resolve_local(
+        {"a":{"$ref":"#/a"}},{"$ref":"#/a","title":"T"}) == {"title":"T"}
+    # Beyond the depth limit scalars survive, nested mappings drop.
+    assert openapi.resolve_local({},1,depth=61) == 1
+    assert openapi.resolve_local(
+        {},{"type":"string","properties":{"x":{"type":"string"}}},
+        depth=61) == {"type":"string"}
 
 def test_inventory_catalog():
     result = openapi.inspect_document(spec())

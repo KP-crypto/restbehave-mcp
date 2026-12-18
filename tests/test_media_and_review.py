@@ -210,8 +210,9 @@ def test_straightforward_split(tmp_path):
     content = json.dumps(doc)
     sheet = create_review_sheet(str(tmp_path), content)
     md = (tmp_path / "review" / "restbehave-review.md").read_text()
-    # No schema in review at all: JSON schema straightforward, text/plain
-    # duplicate dropped. 3 positive + 1 schema.
+    # No 2xx schema in review: JSON schema straightforward, text/plain
+    # duplicate dropped. 3 positive + 1 schema. (Non-2xx schemas do go
+    # to review; see test_release_023_fixes.py.)
     assert sheet["straightforward"] == 4
     schema_rows = [line for line in md.splitlines() if "| schema |" in line and "SC-" in line]
     assert schema_rows == []

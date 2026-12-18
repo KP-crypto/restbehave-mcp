@@ -62,7 +62,8 @@ def _preflight_step(step, state, available):
     )
 
 
-def run_plan(steps, variables=None, dry_run=True, allow_mutations=False):
+def run_plan(steps, variables=None, dry_run=True, allow_mutations=False,
+             schema_cache=None):
     """Validate plan structure, then execute sequentially, stopping on failure."""
     if not isinstance(steps, list) or not 1 <= len(steps) <= 100:
         raise ValueError("Provide 1 to 100 steps")
@@ -93,7 +94,15 @@ def run_plan(steps, variables=None, dry_run=True, allow_mutations=False):
             if not isinstance(step.get(field, {}), dict):
                 raise ValueError("Assertions and extraction must be mappings")
         if "response_schema" in step:
-            schemas[name] = prepare_schema(step["response_schema"])
+            # Batch generation validates many steps sharing schema
+            # objects; preparing a validator per step dominates runtime.
+            key = id(step["response_schema"])
+            if schema_cache is not None and key in schema_cache:
+                schemas[name] = schema_cache[key]
+            else:
+                schemas[name] = prepare_schema(step["response_schema"])
+                if schema_cache is not None:
+                    schema_cache[key] = schemas[name]
         for key, pointer in step.get("extract", {}).items():
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or not isinstance(pointer, str) or (pointer and not pointer.startswith("/")):
                 raise ValueError("Invalid extraction mapping")

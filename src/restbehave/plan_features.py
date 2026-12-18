@@ -1,7 +1,16 @@
-"""Generate executable Behave scenarios from explicitly reviewed API plans."""
+"""Generate executable Behave scenarios from explicitly reviewed API plans.
+
+Catalog features can be generated one at a time or as a batch against a
+precomputed catalog; the batch path validates the layout/requirements
+once instead of re-planning the whole document per scenario.
+"""
+import hashlib
 import json
 import re
 from pathlib import Path
+
+from .openapi import _inspect, load_document, parse_document, sanitise
+from .planning import _plan
 
 from .plans import run_plan
 from .authorization import SAFE_METHODS
@@ -11,14 +20,15 @@ from .framework_layout import ensure_layout
 
 STEP_SOURCE = "import json\nfrom behave import given, when, then\nfrom restbehave.http import APIClient\nfrom restbehave.plans import substitute\nfrom restbehave.authorization import SAFE_METHODS\nfrom restbehave.validation import json_pointer, check, prepare_schema\n\n@given('API variables are {value}')\ndef variables(context, value):\n    context.api_variables = json.loads(value)\n    context.api_mutations = False\n\n@given('mutating API requests are approved')\ndef approve(context):\n    context.api_mutations = True\n\n@given('the API request URL is {value}')\ndef url(context, value):\n    context.api_request = {\"url\": json.loads(value)}\n\n@given('the API option {field} is {value}')\ndef request_field(context, field, value):\n    if field not in {\"params\", \"body\", \"body_type\", \"form_fields\", \"files\", \"timeout\", \"auth_type\", \"username_env\", \"secret_env\", \"auth_header\"}:\n        raise ValueError(\"Unsupported request field\")\n    context.api_request[field] = json.loads(value)\n\n@when('I execute the API {method} request')\ndef execute(context, method):\n    if method not in SAFE_METHODS and not context.api_mutations:\n        raise ValueError(\"Mutation approval required\")\n    args = {key: substitute(value, context.api_variables) if key not in {\"auth_type\", \"username_env\", \"secret_env\", \"auth_header\"} else value\n            for key, value in context.api_request.items()}\n    if not hasattr(context, \"api_client\"):\n        context.api_client = APIClient()\n        context.add_cleanup(context.api_client.__exit__, None, None, None)\n    context.api_response = context.api_client.request(method=method, **args)\n\n@then('the API response status should be {status:d}')\ndef status(context, status):\n    assert context.api_response[\"status_code\"] == status, \"Unexpected HTTP status\"\n\n@then('the API JSON assertion is {value}')\ndef assertion(context, value):\n    pointer, expected = json.loads(value)\n    assert context.api_response.get(\"body_format\", \"json\") in {\"json\", \"xml\"}\n    assert check(json_pointer(context.api_response[\"body\"], pointer), substitute(expected, context.api_variables))[\"passed\"], \"JSON assertion failed\"\n\n@then('the API response schema is {value}')\ndef schema(context, value):\n    assert context.api_response.get(\"body_format\", \"json\") == \"json\"\n    assert prepare_schema(json.loads(value)).is_valid(context.api_response[\"body\"]), \"Schema validation failed\"\n\n@then('I capture API response value {value}')\ndef capture(context, value):\n    name, pointer = json.loads(value)\n    assert context.api_response.get(\"body_format\", \"json\") in {\"json\", \"xml\"}\n    context.api_variables[name] = json_pointer(context.api_response[\"body\"], pointer)\n"
 
-def generate_plan_feature(workspace, name, steps, variables=None, allow_mutations=False, trace=None, cases=None):
-    """Generate standalone detailed Gherkin from explicitly reviewed inputs."""
+def _feature_files(name, steps, variables=None, allow_mutations=False,
+                   trace=None, cases=None, schema_cache=None):
+    """Validate one plan and return {relative path: file text}."""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,79}", name):
         raise ValueError("Use a simple ASCII plan identifier")
     if variables is not None and not isinstance(variables, dict):
         raise ValueError("Variables must be a mapping")
     if cases is None:
-        run_plan(steps, variables, dry_run=True)
+        run_plan(steps, variables, dry_run=True, schema_cache=schema_cache)
     else:
         if variables is not None or not isinstance(cases, list) or not 1 <= len(cases) <= 100:
             raise ValueError("Provide 1 to 100 outline cases instead of variables")
@@ -33,16 +43,21 @@ def generate_plan_feature(workspace, name, steps, variables=None, allow_mutation
             names.add(case["name"])
             if not isinstance(case["variables"], dict) or not isinstance(case["statuses"], list) or len(case["statuses"]) != len(steps):
                 raise ValueError("Provide variables and one status per step")
-            run_plan([{**step, "expected_status": status} for step, status in zip(steps, case["statuses"])], case["variables"], dry_run=True)
+            run_plan([{**step, "expected_status": status} for step, status in zip(steps, case["statuses"])], case["variables"], dry_run=True, schema_cache=schema_cache)
     if type(allow_mutations) is not bool:
         raise ValueError("Mutation approval must be boolean")
     if any(step["method"] not in SAFE_METHODS for step in steps) and not allow_mutations:
         raise ValueError("Generated mutating plans require explicit approval")
     if any(step.get("headers") for step in steps):
         raise ValueError("Use environment-backed authentication; literal headers are not persisted")
-    root = Path(workspace).resolve()
     def encode(value):
-        return json.dumps(value, ensure_ascii=True, allow_nan=False)
+        text = json.dumps(value, ensure_ascii=True, allow_nan=False)
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:  # lone surrogates from a spec fixture
+            text = json.dumps(sanitise(value), ensure_ascii=True,
+                              allow_nan=False)
+        return text
     lines = [f"Feature: Reviewed API scenario {name}", "", f"  Scenario: Execute {name}"]
     if trace:
         lines.insert(0, "# Specification trace: " + encode(trace))
@@ -80,15 +95,24 @@ def generate_plan_feature(workspace, name, steps, variables=None, allow_mutation
         for case in cases:
             values = [case["name"], encode(case["variables"])] + [str(x) for x in case["statuses"]]
             lines.append("      | " + " | ".join(cell(x) for x in values) + " |")
-    files = {
+    return {
         "features/" + name + ".feature": "\n".join(lines) + "\n",
         "features/steps/detailed_api_steps.py": STEP_SOURCE,
     }
+
+
+def _write_files(root, files):
+    """Write generated files once, scaffolding layout/requirements once.
+
+    Existence of every target is checked before anything is written, so
+    a conflict leaves the workspace untouched.
+    """
     pending = []
     for relative, content in files.items():
         path = workspace_path(root, relative)
         if path.exists():
-            if relative.endswith("/detailed_api_steps.py") and path.read_text(encoding="utf-8") == content:
+            if relative.endswith("/detailed_api_steps.py") \
+                    and path.read_text(encoding="utf-8") == content:
                 continue
             raise FileExistsError("Existing generated file would be overwritten")
         pending.append((relative, path, content))
@@ -100,22 +124,41 @@ def generate_plan_feature(workspace, name, steps, variables=None, allow_mutation
         created.append(relative)
     if ensure_requirements(root):
         created.append("requirements.txt")
+    return created
+
+
+def generate_plan_feature(workspace, name, steps, variables=None,
+                          allow_mutations=False, trace=None, cases=None):
+    """Generate standalone detailed Gherkin from explicitly reviewed inputs."""
+    files = _feature_files(name, steps, variables, allow_mutations,
+                           trace, cases)
+    created = _write_files(Path(workspace).resolve(), files)
     return {"created": created, "plan": name, "planned_steps": len(steps),
             "requirements_preserved": "requirements.txt" not in created}
 
 
-def generate_catalog_feature(workspace, content, scenario_id, name, steps,
-                             variables=None, allow_mutations=False):
-    """Bind a reviewed fixture to one deterministic specification scenario."""
-    from .planning import plan_document
-    import hashlib
+def _catalog_and_hash(content, document_url, document_path, catalog,
+                      spec_hash):
+    """Resolve a precomputed catalog/hash or build them from one source."""
+    if catalog is not None:
+        if spec_hash is None:
+            if content is None:
+                raise ValueError(
+                    "spec_hash is required with a precomputed catalog")
+            spec_hash = hashlib.sha256(
+                content.encode("utf-8", "surrogatepass")).hexdigest()
+        return catalog, spec_hash
+    text, base = load_document(content, document_url, document_path)
+    catalog = _plan(_inspect(parse_document(text), base))
+    return catalog, hashlib.sha256(
+        text.encode("utf-8", "surrogatepass")).hexdigest()
 
-    catalog = plan_document(content)
-    scenario = next((item for item in catalog["scenarios"]
-                     if item["id"] == scenario_id), None)
+
+def _check_catalog_step(scenario, steps):
     if scenario is None:
         raise ValueError("Unknown scenario identifier")
-    if not isinstance(steps, list) or not steps or not isinstance(steps[-1], dict):
+    if not isinstance(steps, list) or not steps \
+            or not isinstance(steps[-1], dict):
         raise ValueError("Provide a reviewed fixture with a final target step")
     target = steps[-1]
     if target.get("method") != scenario["source"]["method"]:
@@ -125,8 +168,81 @@ def generate_catalog_feature(workspace, content, scenario_id, name, steps,
         raise ValueError("Fixture status conflicts with the documented status")
     if scenario["category"] == "schema" and "response_schema" not in target:
         raise ValueError("Schema scenarios require an explicit response schema")
-    trace = {"scenario_id": scenario_id, "source": scenario["source"],
-             "category": scenario["category"],
-             "spec_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest()}
-    return generate_plan_feature(workspace, name, steps, variables,
-                                 allow_mutations, trace=trace)
+
+
+def _trace(scenario, scenario_id, spec_hash):
+    return {"scenario_id": scenario_id, "source": scenario["source"],
+            "category": scenario["category"], "spec_sha256": spec_hash}
+
+
+def generate_catalog_feature(workspace, content=None, scenario_id=None,
+                             name=None, steps=None, variables=None,
+                             allow_mutations=False, document_url=None,
+                             document_path=None, catalog=None,
+                             spec_hash=None):
+    """Bind a reviewed fixture to one deterministic specification scenario.
+
+    The document comes from exactly one of content / document_url /
+    document_path, unless a precomputed ``catalog`` (with ``spec_hash``)
+    is supplied, in which case no document is parsed at all.
+    """
+    catalog, spec_hash = _catalog_and_hash(
+        content, document_url, document_path, catalog, spec_hash)
+    scenario = next((item for item in catalog["scenarios"]
+                     if item["id"] == scenario_id), None)
+    _check_catalog_step(scenario, steps)
+    return generate_plan_feature(
+        workspace, name, steps, variables, allow_mutations,
+        trace=_trace(scenario, scenario_id, spec_hash))
+
+
+def generate_catalog_features(workspace, items, catalog, spec_hash,
+                              allow_mutations=False):
+    """Generate many catalog features against a precomputed catalog.
+
+    ``items`` is a list of {"scenario_id", "name", "steps"} mappings.
+    The document is never re-parsed or re-planned per row, and the
+    layout/requirements scaffold is validated and written once.
+    Per-row failures are collected in ``invalid``; the rest still run.
+    """
+    root = Path(workspace).resolve()
+    index = {item["id"]: item for item in catalog["scenarios"]}
+    schema_cache = {}
+    files, invalid, seen_names = {}, [], set()
+    steps_rel = "features/steps/detailed_api_steps.py"
+    steps_path = workspace_path(root, steps_rel)
+    if steps_path.exists() \
+            and steps_path.read_text(encoding="utf-8") != STEP_SOURCE:
+        return {"created": [], "generated": 0,
+                "invalid": [{"id": item["scenario_id"],
+                             "reason": "Existing generated file would be "
+                                       "overwritten"} for item in items]}
+    for item in items:
+        scenario_id, name, steps = (item["scenario_id"], item["name"],
+                                    item["steps"])
+        try:
+            scenario = index.get(scenario_id)
+            _check_catalog_step(scenario, steps)
+            if name in seen_names:
+                raise FileExistsError(
+                    "Existing generated file would be overwritten")
+            generated = _feature_files(
+                name, steps, allow_mutations=allow_mutations,
+                trace=_trace(scenario, scenario_id, spec_hash),
+                schema_cache=schema_cache)
+            relative = "features/" + name + ".feature"
+            if workspace_path(root, relative).exists():
+                raise FileExistsError(
+                    "Existing generated file would be overwritten")
+            seen_names.add(name)
+            files[relative] = generated[relative]
+        except (ValueError, FileExistsError) as exc:
+            invalid.append({"id": scenario_id, "reason": str(exc)})
+    created = []
+    if files:
+        files[steps_rel] = STEP_SOURCE
+        created = _write_files(root, files)
+    return {"created": created,
+            "generated": len([c for c in created
+                              if c.endswith(".feature")]),
+            "invalid": invalid}

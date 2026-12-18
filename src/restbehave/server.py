@@ -191,19 +191,33 @@ def run_api_plan(steps: list[dict[str, Any]], variables: dict[str, Any] | None =
     only use authorized endpoints. Mutating methods require explicit permission."""
     return execute_plan(steps, variables, dry_run, allow_mutations)
 
-from .openapi import inspect_document
+from .openapi import inspect_document, sanitise
 
+# Document tools accept exactly one source: inline content (up to
+# 20 MB), document_url (http/https, fetched honouring the proxy/CA
+# environment), or document_path (local file). External $refs resolve
+# relative to the URL/path base; inline content has no base.
 @mcp.tool()
-def inspect_api_document(content: str) -> dict:
-    """Inventory client-supplied OpenAPI 3.x or Swagger 2.0 JSON/YAML; no network access."""
-    return inspect_document(content)
+def inspect_api_document(content: str | None = None,
+                         document_url: str | None = None,
+                         document_path: str | None = None) -> dict:
+    """Inventory an OpenAPI 3.x or Swagger 2.0 document (JSON/YAML).
+
+    Provide exactly one of content, document_url or document_path.
+    Returns title, operation_count, methods, operations and issues;
+    unresolved external $refs explain what base they need."""
+    return sanitise(inspect_document(content, document_url, document_path))
 
 from .planning import plan_document
 
 @mcp.tool()
-def plan_api_document(content: str) -> dict:
-    """Build a deterministic review-only scenario catalog from OpenAPI or Swagger."""
-    return plan_document(content)
+def plan_api_document(content: str | None = None,
+                      document_url: str | None = None,
+                      document_path: str | None = None) -> dict:
+    """Build a deterministic review-only scenario catalog from OpenAPI
+    or Swagger. Provide exactly one of content, document_url or
+    document_path."""
+    return sanitise(plan_document(content, document_url, document_path))
 
 
 from .plans import run_dataset
@@ -231,17 +245,22 @@ def create_plan_feature(workspace: str, name: str, steps: list[dict[str, Any]],
 
 
 @mcp.tool()
-def create_catalog_feature(workspace: str, content: str, scenario_id: str,
-                           name: str, steps: list[dict[str, Any]],
+def create_catalog_feature(workspace: str, content: str | None = None,
+                           scenario_id: str = "", name: str = "",
+                           steps: list[dict[str, Any]] | None = None,
                            variables: dict[str, Any] | None = None,
-                           allow_mutations: bool = False) -> dict:
+                           allow_mutations: bool = False,
+                           document_url: str | None = None,
+                           document_path: str | None = None) -> dict:
     """Generate a feature for one catalog scenario using a reviewed fixture.
+    Provide exactly one of content, document_url or document_path.
     The final step must target the reviewed operation; verify its URL and data.
     Unknown expected statuses must be supplied explicitly by the reviewer."""
     from .plan_features import generate_catalog_feature
-    return generate_catalog_feature(str(approved_workspace(workspace)), content,
-                                    scenario_id, name, steps, variables,
-                                    allow_mutations)
+    return sanitise(generate_catalog_feature(
+        str(approved_workspace(workspace)), content, scenario_id, name,
+        steps, variables, allow_mutations, document_url=document_url,
+        document_path=document_path))
 
 
 from .review import create_review_sheet as _create_review_sheet
@@ -249,40 +268,81 @@ from .review import generate_from_review_sheet as _generate_from_review_sheet
 from .review import generate_straightforward_features as _generate_straightforward
 
 @mcp.tool()
-def create_review_sheet(workspace: str, content: str,
+def create_review_sheet(workspace: str, content: str | None = None,
                         name: str = "restbehave-review",
-                        overwrite: bool = False) -> dict:
-    """Write review/<name>.md + .json for unknown-outcome scenarios only.
-    Straightforward scenarios (positive, JSON schema) are excluded — use
-    generate_straightforward_features for those. Proposed statuses are
-    labelled proposals for the user to approve in the Markdown checkboxes.
-    Never overwrites an existing sheet unless overwrite=True."""
-    return _create_review_sheet(str(approved_workspace(workspace)), content,
-                                name, overwrite)
+                        overwrite: bool = False,
+                        document_url: str | None = None,
+                        document_path: str | None = None,
+                        auth_env: str | None = None,
+                        auth_type: str = "bearer",
+                        auth_header: str = "Authorization",
+                               username_env: str | None = None) -> dict:
+    """Write review/<name>.md + .json for review scenarios only.
+    Provide exactly one of content, document_url or document_path.
+    Straightforward scenarios (declared 2xx positive/schema) are
+    excluded — use generate_straightforward_features for those. The
+    sheet holds extra boundary/negative cases, non-2xx schema
+    scenarios, and auth-required rows unless auth_env names the
+    credential environment variable (auth_type bearer/api_key/custom/basic).
+    Proposed statuses are labelled proposals for the user to approve
+    in the Markdown checkboxes. Never overwrites an existing sheet
+    unless overwrite=True."""
+    return sanitise(_create_review_sheet(
+        str(approved_workspace(workspace)), content, name, overwrite,
+        document_url=document_url, document_path=document_path,
+        auth_env=auth_env, auth_type=auth_type,
+        auth_header=auth_header, username_env=username_env))
 
 @mcp.tool()
-def generate_from_review_sheet(workspace: str, content: str,
+def generate_from_review_sheet(workspace: str, content: str | None = None,
                                sheet: str = "review/restbehave-review.json",
                                allow_mutations: bool = False,
-                               base_url: str | None = None) -> dict:
+                               base_url: str | None = None,
+                               document_url: str | None = None,
+                               document_path: str | None = None,
+                               auth_env: str | None = None,
+                               auth_type: str = "bearer",
+                               auth_header: str = "Authorization",
+                               username_env: str | None = None) -> dict:
     """Generate Behave features only for rows approved in the review sheet.
-    Markdown checkboxes (plus group-approval lines) are the source of truth;
-    the spec hash must match the supplied document."""
-    return _generate_from_review_sheet(str(approved_workspace(workspace)),
-                                       content, sheet, allow_mutations, base_url)
+    Provide exactly one of content, document_url or document_path.
+    Markdown checkboxes (plus group-approval lines) are the source of
+    truth; the spec hash must match the supplied document. Auth fields
+    recorded in the sheet are carried into steps; auth_env overrides
+    them for auth-required rows."""
+    return sanitise(_generate_from_review_sheet(
+        str(approved_workspace(workspace)), content, sheet,
+        allow_mutations, base_url, document_url=document_url,
+        document_path=document_path, auth_env=auth_env,
+        auth_type=auth_type, auth_header=auth_header,
+        username_env=username_env))
 
 
 @mcp.tool()
-def generate_straightforward_features(workspace: str, content: str,
+def generate_straightforward_features(workspace: str,
+                                      content: str | None = None,
                                       base_url: str | None = None,
-                                      allow_mutations: bool = False) -> dict:
+                                      allow_mutations: bool = False,
+                                      document_url: str | None = None,
+                                      document_path: str | None = None,
+                                      auth_env: str | None = None,
+                                      auth_type: str = "bearer",
+                                      auth_header: str = "Authorization",
+                               username_env: str | None = None) -> dict:
     """Generate Behave features for straightforward scenarios directly.
-    Positive and application/json schema scenarios declare their expected
-    outcome in the specification, so no review sheet is needed; the user
-    decides afterwards whether to keep the generated features.
+    Provide exactly one of content, document_url or document_path.
+    Declared 2xx positive/schema scenarios need no review; non-2xx
+    schema scenarios go to the review sheet instead. Auth-required
+    operations are included only when auth_env names the credential
+    environment variable (auth_type bearer/api_key/custom/basic, auth_header
+    for header schemes); otherwise they wait in the review sheet.
     Mutations require allow_mutations=True and operator opt-in at runtime."""
-    return _generate_straightforward(str(approved_workspace(workspace)),
-                                     content, base_url, allow_mutations)
+    return sanitise(_generate_straightforward(
+        str(approved_workspace(workspace)), content, base_url,
+        allow_mutations, document_url=document_url,
+        document_path=document_path, auth_env=auth_env,
+        auth_type=auth_type, auth_header=auth_header,
+        username_env=username_env))
 
 
 def main():

@@ -1,10 +1,18 @@
 """Split catalog: straightforward scenarios run directly; review the rest.
 
-Known-outcome scenarios (positive, and application/json schema) have
-their expected result declared in the specification, so the framework
-generates them directly. Only unknown-outcome scenarios go in the
-review sheet, where Markdown checkboxes are the source of truth for
-approval and proposed statuses are labelled proposals, never facts.
+Straightforward scenarios are the declared 2xx positive and 2xx schema
+scenarios: the specification itself declares the expected outcome, so
+the framework generates them directly with no review. Auth-required
+operations are straightforward only when an auth fixture (``auth_env``)
+is supplied; without one their known rows go to the review sheet marked
+``requires_auth`` instead of generating guaranteed 401s.
+
+Everything else goes in the review sheet: extra boundary/negative cases
+(type, required, optional, enum, boundary, auth), documented non-2xx
+statuses, and 4xx/5xx (or otherwise non-2xx) response-schema scenarios,
+which describe error shapes a reviewer should confirm before asserting.
+Markdown checkboxes are the source of truth for approval and proposed
+statuses are labelled proposals, never facts.
 """
 import copy
 import hashlib
@@ -12,14 +20,27 @@ import json
 import re
 from collections import Counter, OrderedDict
 from pathlib import Path
+from urllib.parse import quote
 
-from .media import classify_media_type
-from .openapi import inspect_document, parse_document, resolve_local
-from .planning import plan_document
+from .media import classify_media_type, is_json_media_type
+from .openapi import _inspect, load_document, parse_document, sanitise
+from .planning import _plan
 from .workspace import workspace_path
 
 PROPOSED_STATUS = {"required": 400, "type": 400, "enum": 400, "boundary": 400}
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_HEADER_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+_FORMAT_SAMPLES = {
+    "date-time": "2026-01-01T00:00:00Z", "date": "2026-01-01",
+    "time": "00:00:00", "email": "test@example.com",
+    "uri": "https://example.com/", "url": "https://example.com/",
+    "hostname": "example.com", "ipv4": "127.0.0.1", "ipv6": "::1",
+    "uuid": "00000000-0000-4000-8000-000000000000",
+    "byte": "dGVzdA==", "binary": "test",
+}
+_NAME_SAMPLES = {"username": "testuser", "user": "testuser",
+                 "email": "test@example.com", "slug": "test-slug"}
 
 
 def _example(schema, depth=0):
@@ -46,14 +67,87 @@ def _example(schema, depth=0):
     if kind == "boolean":
         return True
     if kind == "string":
-        fmt = schema.get("format", "")
-        return {"date-time": "2026-01-01T00:00:00Z", "date": "2026-01-01",
-                "email": "test@example.com", "uri": "https://example.com/",
-                "uuid": "00000000-0000-4000-8000-000000000000"}.get(fmt, "test")
+        return _FORMAT_SAMPLES.get(schema.get("format", ""), "test")
     for key in ("allOf", "anyOf", "oneOf"):
         if schema.get(key):
             return _example(schema[key][0], depth + 1)
     return None
+
+
+def _param_schema(param):
+    """Schema for a parameter, Swagger-style inline fields included."""
+    if isinstance(param.get("schema"), dict):
+        return param["schema"]
+    return {key: param[key] for key in
+            ("type", "format", "enum", "default", "example", "items")
+            if key in param}
+
+
+def _param_value(param):
+    """Synthesise a parameter fixture.
+
+    Precedence: parameter example/examples, then schema example/default,
+    then first enum value, then a type/format/name sample.
+    """
+    if "example" in param:
+        return copy.deepcopy(param["example"])
+    examples = param.get("examples")
+    if isinstance(examples, dict) and examples:
+        first = next(iter(examples.values()))
+        if isinstance(first, dict) and "value" in first:
+            return copy.deepcopy(first["value"])
+        return copy.deepcopy(first)
+    if isinstance(examples, list) and examples:
+        return copy.deepcopy(examples[0])
+    schema = _param_schema(param)
+    for key in ("example", "default"):
+        if key in schema:
+            return copy.deepcopy(schema[key])
+    if schema.get("enum"):
+        return copy.deepcopy(schema["enum"][0])
+    if schema.get("format") in _FORMAT_SAMPLES:
+        return _FORMAT_SAMPLES[schema["format"]]
+    # Name hints beat the generic string sample (/user/{username}
+    # should not become /user/test, let alone /user/1).
+    name = str(param.get("name", "")).lower()
+    if name in _NAME_SAMPLES:
+        return _NAME_SAMPLES[name]
+    if "username" in name:
+        return "testuser"
+    value = _example(schema)
+    return value if value is not None else "test"
+
+
+def _auth_config(auth_env=None, auth_type="bearer",
+                 auth_header="Authorization", username_env=None):
+    """Validate an optional auth fixture; None means no fixture supplied.
+
+    The secret itself is never handled: steps reference the environment
+    variable name (``secret_env``) only.
+    """
+    if not auth_env:
+        return None
+    if not isinstance(auth_env, str) or not _ENV_NAME.fullmatch(auth_env):
+        raise ValueError("auth_env must be an environment variable name")
+    if auth_type not in {"bearer", "api_key", "custom", "basic"}:
+        raise ValueError("auth_type must be bearer, api_key, custom or basic")
+    if auth_type == "basic" and not username_env:
+        raise ValueError("username_env is required for basic auth")
+    if username_env and not _ENV_NAME.fullmatch(username_env):
+        raise ValueError("username_env must be an environment variable name")
+    header = auth_header or "Authorization"
+    if not isinstance(header, str) or not _HEADER_NAME.fullmatch(header):
+        raise ValueError("auth_header must be a simple header name")
+    config = {"auth_type": auth_type, "secret_env": auth_env,
+              "auth_header": header}
+    if username_env:
+        config["username_env"] = username_env
+    return config
+
+
+def _requires_auth(op):
+    security = op.get("security") or []
+    return bool(security) and {} not in security
 
 
 def _request_schema(op):
@@ -64,7 +158,8 @@ def _request_schema(op):
         if isinstance(content, dict):
             for mime, entry in content.items():
                 kind = classify_media_type(mime)
-                if kind in {"json", "xml", "form", "multipart"} and isinstance(entry, dict):
+                if kind in {"json", "xml", "form", "multipart"} \
+                        and isinstance(entry, dict):
                     return kind, entry.get("schema", {})
     for param in op.get("parameters", []):
         if param.get("in") == "body" and isinstance(param.get("schema"), dict):
@@ -72,8 +167,45 @@ def _request_schema(op):
             kind = classify_media_type(consumes[0])
             return (kind if kind in {"json", "xml"} else "json"), param["schema"]
     if op.get("form_data_parameters"):
+        # Swagger formData: honour the declared consumes type
+        # (e.g. Petstore updatePetWithForm is urlencoded, not multipart).
+        for mime in op.get("consumes") or []:
+            kind = classify_media_type(mime)
+            if kind in {"form", "multipart"}:
+                return kind, {}
         return "multipart", {}
     return "json", {}
+
+
+def _op_context(op, auth):
+    """Per-operation fixtures, computed once and shared by its rows."""
+    body_type, schema = _request_schema(op)
+    params = op.get("parameters", [])
+    query = {p["name"]: _param_value(p) for p in params
+             if p.get("in") == "query" and p.get("required")}
+    path_params = {}
+    for placeholder in re.findall(r"\{([^}]+)\}", op.get("path", "")):
+        param = next((p for p in params if p.get("in") == "path"
+                      and p.get("name") == placeholder), None)
+        path_params[placeholder] = _param_value(param) if param else \
+            _NAME_SAMPLES.get(placeholder.lower(), "1")
+    form_fields = {p["name"]: _param_value(p) for p in params
+                   if p.get("in") == "formData" and p.get("required")
+                   and _param_schema(p).get("type") != "file"}
+    fixture = _example(schema) if schema else None
+    if body_type in {"form", "multipart"} and isinstance(fixture, dict) \
+            and len(fixture) > 200:
+        # Form fields are capped at 200; keep required properties first
+        # (some specs declare hundreds of optional form fields).
+        required = [k for k in schema.get("required", []) if k in fixture]
+        keep = required + [k for k in fixture if k not in required]
+        fixture = {k: fixture[k] for k in keep[:200]}
+    requires_auth = _requires_auth(op)
+    return {"body_type": body_type, "fixture": fixture,
+            "params": query, "path_params": path_params,
+            "form_fields": form_fields or None,
+            "requires_auth": requires_auth,
+            "auth": auth if requires_auth and auth else None}
 
 
 def _pointer_parts(name):
@@ -118,6 +250,24 @@ def _apply_mutation(fixture, scenario):
     return fixture
 
 
+def _mutate_param(values, scenario):
+    """Apply a parameter scenario's mutation to a copied fixture dict."""
+    category, change, name = (scenario["category"], scenario["change"],
+                              scenario["name"])
+    if category in {"required", "optional"}:
+        values.pop(name, None)
+    elif category == "type":
+        documented = change.get("documented_type") if isinstance(change, dict) else None
+        values[name] = "wrong-type" if documented != "string" else 12345
+    elif category == "enum":
+        values[name] = "__invalid_enum_value__"
+    elif category == "boundary" and isinstance(change, dict):
+        candidates = change.get("candidates") or []
+        if candidates and isinstance(candidates[0], (int, float)):
+            values[name] = candidates[0]
+    return values
+
+
 def _field_label(scenario):
     parts = _pointer_parts(scenario["name"])
     if parts:
@@ -134,7 +284,7 @@ def _describe(scenario):
         return f"Documented {scenario['name']} response"
     if category == "schema":
         mime = change.get("media_type", "json") if isinstance(change, dict) else "json"
-        return f"Response matches schema ({mime})"
+        return f"Response matches schema for {scenario['name']} ({mime})"
     if category == "required":
         return f"Missing required field: {field}"
     if category == "optional":
@@ -181,61 +331,111 @@ def _base_url(inventory, doc):
     return None
 
 
-def _known_outcome(scenario):
-    """Outcome declared in the spec: positive and schema scenarios.
+def _is_2xx(status):
+    return isinstance(status, int) and 200 <= status < 300
 
-    Schema scenarios never go in the review sheet: the spec declares
-    both the status and the response shape, so there is nothing for a
-    reviewer to decide.
+
+def _known_outcome(scenario, requires_auth, auth_supplied):
+    """Straightforward = declared 2xx positive/schema outcome.
+
+    Non-2xx schema scenarios describe error shapes and always go to
+    review. Auth-required operations are straightforward only with an
+    auth fixture; otherwise generating them would assert a 2xx the API
+    will answer with 401.
     """
-    return scenario["category"] in ("positive", "schema")
+    if scenario["category"] == "positive":
+        known = _is_2xx(scenario.get("expected_status"))
+    elif scenario["category"] == "schema":
+        # Only JSON schemas can be asserted by generated steps; a
+        # non-JSON-only schema (image/png, text/plain) goes to review
+        # unless dedupe drops it in favour of a JSON declaration.
+        known = _is_2xx(scenario.get("expected_status")) \
+            and _is_json_schema(scenario)
+    else:
+        known = False
+    return known and (not requires_auth or auth_supplied)
 
 
 def _is_json_schema(scenario):
     if scenario["category"] != "schema" or not isinstance(scenario["change"], dict):
         return False
     mime = scenario["change"].get("media_type", "")
-    return mime.split(";")[0].strip().lower() == "application/json"
+    # Swagger 2.0 response schemas carry no media type in the catalog.
+    return mime == "swagger" or is_json_media_type(mime)
 
 
-def _build_rows(content):
-    """Return (title, spec_hash, base_url, known_rows, review_rows)."""
-    doc = parse_document(content)
-    inventory = inspect_document(content)
-    catalog = plan_document(content)
+def _build_rows(content=None, document_url=None, document_path=None,
+                auth=None):
+    """Parse/inspect/plan once; return rows split straightforward/review."""
+    text, base = load_document(content, document_url, document_path)
+    doc = parse_document(text)
+    inventory = _inspect(doc, base)
+    catalog = _plan(inventory)
     ops = {(op["method"], op["path"]): op for op in inventory["operations"]}
-    title = doc.get("info", {}).get("title", "API")
-    spec_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-    known, review = [], []
+    contexts = {}
+    title = (doc.get("info") or {}).get("title", "API") \
+        if isinstance(doc.get("info"), dict) else "API"
+    spec_hash = hashlib.sha256(
+        text.encode("utf-8", "surrogatepass")).hexdigest()
+    rows = []
     for scenario in catalog["scenarios"]:
-        op = ops.get((scenario["source"]["method"], scenario["source"]["path"]), {})
-        body_type, schema = _request_schema(op)
-        fixture = _apply_mutation(copy.deepcopy(_example(schema)), scenario) \
-            if schema else None
+        key = (scenario["source"]["method"], scenario["source"]["path"])
+        op = ops.get(key, {})
+        if key not in contexts:
+            contexts[key] = _op_context(op, auth)
+        ctx = contexts[key]
+        category, location = scenario["category"], scenario["location"]
+        if category in {"required", "optional", "type", "enum", "boundary"} \
+                and _pointer_parts(scenario["name"]):
+            fixture = _apply_mutation(copy.deepcopy(ctx["fixture"]), scenario)
+        else:
+            fixture = ctx["fixture"]  # shared; never mutated after this
+        params = dict(ctx["params"])
+        path_params = dict(ctx["path_params"])
+        form_fields = dict(ctx["form_fields"]) if ctx["form_fields"] else None
+        if location == "query":
+            params = _mutate_param(params, scenario)
+        elif location == "formData" and form_fields is not None:
+            form_fields = _mutate_param(form_fields, scenario)
+        elif location == "path" and category not in {"required", "optional"}:
+            # A path placeholder cannot be omitted from the URL, so
+            # required/optional path rows keep the valid fixture.
+            path_params = _mutate_param(path_params, scenario)
         status, basis = _proposed_status(scenario, op)
+        description = _describe(scenario)
+        known = _known_outcome(scenario, ctx["requires_auth"], bool(auth))
+        if ctx["requires_auth"] and not auth and category in {
+                "positive", "schema"} and _is_2xx(status):
+            description += (" — requires authentication: supply auth_env "
+                            "to generate directly, or approve here and "
+                            "add credentials")
         row = {
-            "id": scenario["id"], "method": scenario["source"]["method"],
-            "path": scenario["source"]["path"],
+            "id": scenario["id"], "method": key[0], "path": key[1],
             "operation_id": scenario["source"].get("operation_id"),
-            "category": scenario["category"],
-            "description": _describe(scenario),
-            "body_type": body_type, "fixture": fixture,
+            "category": category, "description": description,
+            "body_type": ctx["body_type"], "fixture": fixture,
+            "params": params or None, "path_params": path_params,
+            "form_fields": form_fields,
+            "requires_auth": ctx["requires_auth"],
             "expected_status": status, "status_basis": basis,
             "approved": False,
             "response_schema": (scenario["change"].get("schema")
-                                if scenario["category"] == "schema"
-                                and isinstance(scenario["change"], dict) else None),
+                                if category == "schema"
+                                and _is_json_schema(scenario) else None),
+            "_known": known,
         }
-        if scenario["category"] == "schema" and not _is_json_schema(scenario):
-            # Duplicate declaration of the same response in another media
-            # type (text/plain, text/json, ...). The JSON schema scenario
-            # for this operation covers it; never send schema to review.
-            row["response_schema"] = None
-            row["duplicate_media"] = True
-        (known if _known_outcome(scenario) else review).append(row)
-    # Keep one schema scenario per operation+status, preferring JSON.
+        if category == "schema":
+            row["media_type"] = scenario["change"].get("media_type") \
+                if isinstance(scenario["change"], dict) else None
+            if not _is_json_schema(scenario):
+                row["duplicate_media"] = True
+        if ctx["auth"]:
+            row.update(ctx["auth"])
+        rows.append(row)
+    # One schema scenario per operation+status, preferring
+    # application/json, in whichever bucket the row lands.
     seen, deduped = {}, []
-    for row in known:
+    for row in rows:
         if row["category"] != "schema":
             deduped.append(row)
             continue
@@ -247,57 +447,108 @@ def _build_rows(content):
         elif existing.get("duplicate_media") and not row.get("duplicate_media"):
             deduped[deduped.index(existing)] = row
             seen[key] = row
-    return title, spec_hash, _base_url(inventory, doc), deduped, review
+    known = [row for row in deduped if row["_known"]]
+    review = [row for row in deduped if not row["_known"]]
+    for row in deduped:
+        del row["_known"]
+    return {"title": title, "spec_hash": spec_hash,
+            "base_url": _base_url(inventory, doc),
+            "known": known, "review": review, "catalog": catalog}
+
+
+def _path_value(value):
+    if isinstance(value, bool):
+        text = "true" if value else "false"
+    else:
+        text = str(value)
+    return quote(text, safe="")
 
 
 def _step_for_row(row, base, status):
-    url = base + re.sub(r"\{[^}]+\}", "1", row["path"])
+    path_params = row.get("path_params") or {}
+    url = base + re.sub(
+        r"\{([^}]+)\}",
+        lambda match: _path_value(path_params.get(match.group(1), "1")),
+        row["path"])
     step = {"name": f"{row['method']} {row['path']}", "method": row["method"],
             "url": url, "expected_status": status, "assertions": {}}
-    if row["method"] in {"POST", "PUT", "PATCH"} and row.get("fixture") is not None:
+    if row.get("params"):
+        step["params"] = row["params"]
+    if row.get("form_fields") is not None:
+        step["body_type"] = row["body_type"] \
+            if row["body_type"] in {"form", "multipart"} else "form"
+        step["form_fields"] = {k: v for k, v in row["form_fields"].items()
+                               if isinstance(v, (str, int, float, bool))}
+    elif row["method"] in {"POST", "PUT", "PATCH"} \
+            and row.get("fixture") is not None:
         if row["body_type"] in {"form", "multipart"}:
             step["body_type"] = row["body_type"]
             step["form_fields"] = {k: v for k, v in row["fixture"].items()
-                                   if isinstance(v, (str, int, float, bool))}
+                                   if isinstance(v, (str, int, float, bool))} \
+                if isinstance(row["fixture"], dict) else {}
         elif row["body_type"] == "xml":
             step["body_type"] = "xml"
             step["body"] = row["fixture"] if isinstance(row["fixture"], str) \
                 else json.dumps(row["fixture"])
         else:
             step["body"] = row["fixture"]
-    if row.get("response_schema"):
+    for field in ("auth_type", "secret_env", "auth_header",
+                  "username_env"):
+        if row.get(field):
+            step[field] = row[field]
+    if row.get("response_schema") is not None:
         step["response_schema"] = row["response_schema"]
     return step
 
 
-def generate_straightforward_features(workspace, content, base_url=None,
-                                      allow_mutations=False):
-    """Generate features for known-outcome scenarios; no review needed."""
-    from .plan_features import generate_catalog_feature
+def generate_straightforward_features(workspace, content=None, base_url=None,
+                                      allow_mutations=False,
+                                      document_url=None, document_path=None,
+                                      auth_env=None, auth_type="bearer",
+                                      auth_header="Authorization",
+                                      username_env=None):
+    """Generate features for straightforward scenarios; no review needed.
+
+    Straightforward = declared 2xx positive/schema scenarios, plus
+    auth-required operations when ``auth_env`` names the environment
+    variable holding the credential (``auth_type`` bearer/api_key/custom/basic,
+    ``auth_header`` for header-based schemes). Without ``auth_env``,
+    auth-required rows are left for the review sheet.
+    """
+    from .plan_features import generate_catalog_features
 
     root = Path(workspace).resolve()
-    _title, _hash, spec_base, known, _review = _build_rows(content)
-    base = (base_url or spec_base or "").rstrip("/")
+    auth = _auth_config(auth_env, auth_type, auth_header,
+                        username_env)
+    built = _build_rows(content, document_url, document_path, auth)
+    known, review = built["known"], built["review"]
+    base = (base_url or built["base_url"] or "").rstrip("/")
     if known and not base.startswith(("http://", "https://")):
         raise ValueError("base_url is required when the spec declares no server")
-    created, invalid = [], []
-    for row in known:
-        name = "auto_" + row["id"].lower().replace("-", "_")
-        try:
-            result = generate_catalog_feature(
-                str(root), content, row["id"], name,
-                [_step_for_row(row, base, row["expected_status"])],
-                allow_mutations=allow_mutations)
-            created.extend(result["created"])
-        except (ValueError, FileExistsError) as exc:
-            invalid.append({"id": row["id"], "reason": str(exc)})
-    return {"created": created,
-            "generated": len([c for c in created if c.endswith(".feature")]),
-            "invalid": invalid, "base_url": base or None}
+    items = [{"scenario_id": row["id"],
+              "name": "auto_" + row["id"].lower().replace("-", "_"),
+              "steps": [_step_for_row(row, base, row["expected_status"])]}
+             for row in known]
+    result = generate_catalog_features(str(root), items, built["catalog"],
+                                       built["spec_hash"], allow_mutations)
+    return {**result, "base_url": base or None, "review": len(review),
+            "requires_auth": sum(1 for row in review
+                                 if row.get("requires_auth")
+                                 and row["category"] in {"positive", "schema"})}
 
 
-def create_review_sheet(workspace, content, name="restbehave-review", overwrite=False):
-    """Write review/<name>.md + .json for unknown-outcome scenarios only."""
+def create_review_sheet(workspace, content=None, name="restbehave-review",
+                        overwrite=False, document_url=None,
+                        document_path=None, auth_env=None,
+                        auth_type="bearer", auth_header="Authorization",
+                        username_env=None):
+    """Write review/<name>.md + .json for review scenarios only.
+
+    Straightforward 2xx positive/schema scenarios are excluded (use
+    generate_straightforward_features); the sheet holds extra
+    boundary/negative cases, non-2xx schema scenarios, and — unless
+    ``auth_env`` is supplied — auth-required known rows.
+    """
     if not isinstance(name, str) or not _NAME.fullmatch(name):
         raise ValueError("Use a simple sheet name")
     root = Path(workspace).resolve()
@@ -307,20 +558,27 @@ def create_review_sheet(workspace, content, name="restbehave-review", overwrite=
         raise FileExistsError(
             "Review sheet already exists; it may contain approvals. "
             "Pass overwrite=true to replace it.")
-    title, spec_hash, base_url, known, rows = _build_rows(content)
+    auth = _auth_config(auth_env, auth_type, auth_header,
+                        username_env)
+    built = _build_rows(content, document_url, document_path, auth)
+    title, spec_hash = built["title"], built["spec_hash"]
+    base_url, known, rows = built["base_url"], built["known"], built["review"]
     counts = Counter(row["category"] for row in rows)
     lines = [f"# RESTBehave review — {title}", "",
              f"Spec SHA-256: `{spec_hash[:16]}…` · Review scenarios: {len(rows)} · Straightforward (generated directly, not listed): {len(known)}", "",
              "## Summary", "", "| Category | Count |", "|---|---:|"]
     lines += [f"| {k} | {v} |" for k, v in counts.most_common()]
     lines += ["", "## How to review", "",
-              "All test cases declared in the OpenAPI/Swagger document (positive",
-              "and schema scenarios) have already been written into the feature",
-              "files by the framework — they are not listed here. This sheet",
-              "contains only extra boundary and negative test cases. If you want",
-              "any of them covered, tick **Approve** and confirm or update the",
-              "expected result; approved rows will also be included in the",
-              "feature files. You can also approve whole groups:",
+              "Declared 2xx positive and schema scenarios from the",
+              "OpenAPI/Swagger document are straightforward: the framework",
+              "writes them into feature files directly and they are not",
+              "listed here. This sheet contains the extra cases — boundary",
+              "and negative scenarios, documented error (4xx/5xx) response",
+              "schemas, and auth-required scenarios when no auth fixture",
+              "(auth_env) was supplied. If you want any of them covered,",
+              "tick **Approve** and confirm or update the expected result;",
+              "approved rows will also be included in the feature files.",
+              "You can also approve whole groups:",
               "", "Add a line like this anywhere outside a code block:", "", "```", "approve: required=400, type=400", "```", "",
               "Statuses marked *(proposed)* are suggestions only — change any you "
               "disagree with in the JSON sidecar. Rows marked *— decide —* need a "
@@ -333,23 +591,29 @@ def create_review_sheet(workspace, content, name="restbehave-review", overwrite=
                   "| Approve | ID | Category | Scenario | Fixture | Expected status |",
                   "|---|---|---|---|---|---|"]
         for row in group:
-            tick = "[ ]"
-            fixture = ("`" + json.dumps(row["fixture"], separators=(",", ":"))
-                       .replace("|", "\\|") + "`") if row["fixture"] is not None else "—"
+            shown = row["fixture"] if row["fixture"] is not None else \
+                row.get("form_fields") or row.get("params")
+            fixture = ("`" + json.dumps(sanitise(shown), separators=(",", ":"))
+                       .replace("|", "\\|") + "`") if shown is not None else "—"
             if row["expected_status"] is None:
                 status = "— decide —"
             else:
                 status = f"{row['expected_status']} ({row['status_basis']})"
-            lines.append(f"| {tick} | {row['id']} | {row['category']} | "
+            lines.append(f"| [ ] | {row['id']} | {row['category']} | "
                          f"{row['description']} | {fixture} | {status} |")
         lines.append("")
     sidecar = {"title": title, "spec_sha256": spec_hash,
-               "base_url": base_url, "rows": rows}
+               "base_url": base_url, "straightforward": len(known),
+               "rows": rows}
     md_path.parent.mkdir(parents=True, exist_ok=True)
-    md_path.write_text("\n".join(lines), encoding="utf-8")
-    json_path.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
+    md_path.write_text(sanitise("\n".join(lines)), encoding="utf-8")
+    json_path.write_text(json.dumps(sanitise(sidecar), indent=2),
+                         encoding="utf-8")
     return {"created": [md_rel, json_rel], "scenarios": len(rows),
             "counts": dict(counts), "straightforward": len(known),
+            "requires_auth": sum(1 for row in rows
+                                 if row.get("requires_auth")
+                                 and row["category"] in {"positive", "schema"}),
             "base_url": sidecar["base_url"]}
 
 
@@ -396,18 +660,31 @@ def _group_approvals(groups, rows):
     return approved, status_overrides
 
 
-def generate_from_review_sheet(workspace, content,
+def generate_from_review_sheet(workspace, content=None,
                                sheet="review/restbehave-review.json",
-                               allow_mutations=False, base_url=None):
-    """Generate catalog features only for rows approved in the Markdown."""
-    from .plan_features import generate_catalog_feature
+                               allow_mutations=False, base_url=None,
+                               document_url=None, document_path=None,
+                               auth_env=None, auth_type="bearer",
+                               auth_header="Authorization",
+                               username_env=None):
+    """Generate catalog features only for rows approved in the Markdown.
+
+    The document (exactly one of content / document_url / document_path)
+    must hash-match the sheet. Auth fields recorded in sidecar rows are
+    carried into the generated steps; ``auth_env`` here overrides them
+    for auth-required rows.
+    """
+    from .plan_features import generate_catalog_features
 
     root = Path(workspace).resolve()
     json_path = workspace_path(root, sheet)
     if not json_path.is_file():
         raise FileNotFoundError("Review sheet sidecar not found")
     sidecar = json.loads(json_path.read_text(encoding="utf-8"))
-    if sidecar.get("spec_sha256") != hashlib.sha256(content.encode("utf-8")).hexdigest():
+    text, base_doc = load_document(content, document_url, document_path)
+    spec_hash = hashlib.sha256(
+        text.encode("utf-8", "surrogatepass")).hexdigest()
+    if sidecar.get("spec_sha256") != spec_hash:
         raise ValueError("Specification does not match the review sheet hash")
     md_path = json_path.with_suffix(".md")
     if not md_path.is_file():
@@ -418,7 +695,10 @@ def generate_from_review_sheet(workspace, content,
     base = (base_url or sidecar.get("base_url") or "").rstrip("/")
     if approved and not base.startswith(("http://", "https://")):
         raise ValueError("base_url is required when the spec declares no server")
-    created, skipped, invalid = [], 0, []
+    auth = _auth_config(auth_env, auth_type, auth_header,
+                        username_env)
+    catalog = _plan(_inspect(parse_document(text), base_doc))
+    items, skipped, invalid = [], 0, []
     for row in sidecar["rows"]:
         if row["id"] not in approved:
             skipped += 1
@@ -427,16 +707,14 @@ def generate_from_review_sheet(workspace, content,
         if status is None:
             invalid.append({"id": row["id"], "reason": "no expected status"})
             continue
-        step = _step_for_row(row, base, status)
-        name = "review_" + row["id"].lower().replace("-", "_")
-        try:
-            result = generate_catalog_feature(
-                str(root), content, row["id"], name, [step],
-                allow_mutations=allow_mutations)
-            created.extend(result["created"])
-        except (ValueError, FileExistsError) as exc:
-            invalid.append({"id": row["id"], "reason": str(exc)})
-    return {"created": created, "generated": len(created) and
-            len([c for c in created if c.endswith(".feature")]),
-            "skipped": skipped, "invalid": invalid,
+        if auth and row.get("requires_auth", True):
+            row = {**row, **auth}
+        items.append({
+            "scenario_id": row["id"],
+            "name": "review_" + row["id"].lower().replace("-", "_"),
+            "steps": [_step_for_row(row, base, status)]})
+    result = generate_catalog_features(str(root), items, catalog,
+                                       spec_hash, allow_mutations)
+    return {"created": result["created"], "generated": result["generated"],
+            "skipped": skipped, "invalid": invalid + result["invalid"],
             "approved": len(approved)}
