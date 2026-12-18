@@ -1,5 +1,7 @@
 """Deterministic review catalog; never infer error status from a constraint."""
-from .openapi import _inspect, load_document, parse_document
+from collections import Counter
+
+from .openapi import _inspect, check_detail, load_document, parse_document
 
 def _boundary_candidates(schema, key):
     """Return bounded review candidates, not assertions or complete fixtures."""
@@ -84,11 +86,63 @@ def _walk_schema(schema, location, pointer, required, issues, context, depth=0):
         else:
             issues.append(f"{context}: unsupported array items at {pointer}")
 
-def plan_document(content=None, document_url=None, document_path=None) -> dict:
+def plan_document(content=None, document_url=None, document_path=None,
+                  detail="summary") -> dict:
     """Produce review-only scenarios with explicit traceability and
-    unresolved expectations. Exactly one document source is accepted."""
+    unresolved expectations. Exactly one document source is accepted.
+
+    ``detail="summary"`` (default) replaces each schema scenario's
+    embedded expanded schema with a shallow schema summary, so a
+    large spec's catalog stays a bounded response instead of
+    duplicating shared schemas per scenario; ``detail="full"``
+    returns the complete catalog including full schemas.
+    """
+    check_detail(detail)
     text, base = load_document(content, document_url, document_path)
-    return _plan(_inspect(parse_document(text), base))
+    catalog = _plan(_inspect(parse_document(text), base))
+    return catalog if detail == "full" else summarise_catalog(catalog)
+
+
+def _schema_summary(schema):
+    """Shallow description of a schema; never embeds nested schemas."""
+    if not isinstance(schema, dict):
+        return {}
+    summary = {}
+    if schema.get("type"):
+        summary["type"] = schema["type"]
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        summary["property_count"] = len(properties)
+        summary["properties"] = sorted(properties)[:100]
+    if isinstance(schema.get("required"), list):
+        summary["required"] = schema["required"][:100]
+    for key in ("allOf", "anyOf", "oneOf"):
+        if isinstance(schema.get(key), list):
+            summary[key] = len(schema[key])
+    if isinstance(schema.get("items"), dict) \
+            and schema["items"].get("type"):
+        summary["items_type"] = schema["items"]["type"]
+    return summary
+
+
+def summarise_catalog(catalog):
+    """Bounded-size view of a catalog; see plan_document."""
+    scenarios = []
+    for scenario in catalog["scenarios"]:
+        change = scenario["change"]
+        if isinstance(change, dict) and "schema" in change:
+            change = {"media_type": change.get("media_type"),
+                      "schema_summary": _schema_summary(change["schema"])}
+        elif isinstance(change, dict) \
+                and isinstance(change.get("allowed"), list) \
+                and len(change["allowed"]) > 50:
+            change = {"allowed": change["allowed"][:50],
+                      "allowed_count": len(change["allowed"])}
+        scenarios.append({**scenario, "change": change})
+    return {**catalog, "scenarios": scenarios,
+            "category_counts": dict(Counter(
+                scenario["category"] for scenario in scenarios)),
+            "detail": "summary"}
 
 
 def _plan(inventory) -> dict:
@@ -152,7 +206,12 @@ def _plan(inventory) -> dict:
                     add(*case)
         if op["security"] and {} not in op["security"]:
             add("auth", "security", "credentials", "omit or invalidate authorized test credentials")
-    return {"scenarios": catalog, "issues": issues, "executable": False,
+    # A large spec can produce an issue per composed schema node;
+    # dedupe and cap like the inventory does, with the count kept.
+    deduped = list(dict.fromkeys(issues))
+    if len(deduped) > 200:
+        deduped = deduped[:200] + [f"... and {len(deduped) - 200} more issues"]
+    return {"scenarios": catalog, "issues": deduped, "executable": False,
             "operation_count": len(inventory["operations"]),
             "scenario_count": len(catalog),
             "note": "Review fixtures and expected outcomes before execution; constraint violations have no inferred status."}

@@ -41,6 +41,101 @@ _FORMAT_SAMPLES = {
 }
 _NAME_SAMPLES = {"username": "testuser", "user": "testuser",
                  "email": "test@example.com", "slug": "test-slug"}
+# A response schema embedded in a generated feature (or the review
+# sidecar) is capped at this serialised size. Expanded schemas from a
+# large spec repeat shared sub-schemas at every occurrence — Stripe's
+# known schema rows total gigabytes of JSON text — so anything larger
+# is reduced to a shallow schema (top-level type, property names with
+# their types, required) that still asserts the response's top-level
+# shape without duplicating the whole expansion per feature.
+MAX_EMBEDDED_SCHEMA_BYTES = 65_536
+
+
+def _serialised_size(value, cap=MAX_EMBEDDED_SCHEMA_BYTES):
+    """Approximate JSON size, stopping as soon as it exceeds ``cap``.
+
+    Iterative and shared-subtree-aware in the same way serialisation
+    is: a sub-object referenced ten times counts ten times, because
+    that is what writing it out would cost. Never materialises the
+    serialised text, so estimating a huge schema is itself bounded.
+    """
+    total, stack = 0, [value]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            total += 2
+            for key, item in node.items():
+                total += len(str(key)) + 4
+                stack.append(item)
+        elif isinstance(node, list):
+            total += 2 + len(node)
+            stack.extend(node)
+        elif isinstance(node, str):
+            total += len(node) + 2
+        else:
+            total += 8
+        if total > cap:
+            return total
+    return total
+
+
+def _shallow_schema(schema):
+    """Top-level-only version of a schema too large to embed whole."""
+    shallow = {}
+    for key in ("type", "format", "title", "nullable"):
+        if isinstance(schema.get(key), (str, bool)):
+            shallow[key] = schema[key]
+    if isinstance(schema.get("description"), str):
+        shallow["description"] = schema["description"][:500]
+    required = schema.get("required")
+    if isinstance(required, list):
+        shallow["required"] = [name for name in required
+                               if isinstance(name, str)][:1000]
+    properties = {}
+    sources = [schema] + [entry for entry in schema.get("allOf", [])
+                          if isinstance(entry, dict)] \
+        if isinstance(schema.get("allOf"), list) else [schema]
+    for source in sources:
+        props = source.get("properties")
+        if isinstance(props, dict):
+            for name, prop in props.items():
+                if name in properties or len(properties) >= 1000:
+                    continue
+                kind = prop.get("type") if isinstance(prop, dict) else None
+                properties[name] = {"type": kind} \
+                    if isinstance(kind, str) else {}
+    if properties:
+        shallow["properties"] = properties
+        shallow.setdefault("type", "object")
+    items = schema.get("items")
+    if isinstance(items, dict):
+        kind = items.get("type")
+        shallow["items"] = {"type": kind} if isinstance(kind, str) else {}
+        shallow.setdefault("type", "array")
+    if isinstance(schema.get("enum"), list) and len(schema["enum"]) <= 50:
+        shallow["enum"] = schema["enum"]
+    shallow["x-restbehave-schema-trimmed"] = (
+        f"original schema exceeded {MAX_EMBEDDED_SCHEMA_BYTES} bytes "
+        "serialised; only the top-level type, properties and required "
+        "fields are asserted")
+    return shallow
+
+
+def trim_response_schema(schema, cache=None):
+    """Return ``schema`` unchanged if small, else its shallow form.
+
+    ``cache`` (id -> result) lets a batch sharing schema objects pay
+    the size estimate once per distinct schema.
+    """
+    if not isinstance(schema, dict):
+        return schema
+    if cache is not None and id(schema) in cache:
+        return cache[id(schema)]
+    result = schema if _serialised_size(schema) <= MAX_EMBEDDED_SCHEMA_BYTES \
+        else _shallow_schema(schema)
+    if cache is not None:
+        cache[id(schema)] = result
+    return result
 
 
 def _example(schema, depth=0):
@@ -215,39 +310,53 @@ def _pointer_parts(name):
 
 
 def _apply_mutation(fixture, scenario):
-    """Apply the scenario's single mutation to a copy of the fixture."""
+    """Apply the scenario's single mutation, copy-on-write.
+
+    Only the containers on the path to the mutated field are copied;
+    every other subtree is shared with the operation's fixture. A
+    deepcopy per row duplicates a large fixture for each of its
+    (potentially thousands of) review rows.
+    """
     category, change = scenario["category"], scenario["change"]
     parts = _pointer_parts(scenario["name"])
     if not parts or not isinstance(fixture, dict):
         return fixture
-    target = fixture
+    steps, target = [], fixture
     for part in parts[:-1]:
         if part == "*":
             if isinstance(target, list) and target:
+                steps.append((target, 0))
                 target = target[0]
             continue
         if not isinstance(target, dict) or part not in target:
             return fixture
+        steps.append((target, part))
         target = target[part]
     last = parts[-1]
     if isinstance(target, list):
         if not target:
             return fixture
+        steps.append((target, 0))
         target = target[0]
     if not isinstance(target, dict):
         return fixture
+    mutated = dict(target)
     if category in {"required", "optional"}:
-        target.pop(last, None)
+        mutated.pop(last, None)
     elif category == "type":
         documented = change.get("documented_type") if isinstance(change, dict) else None
-        target[last] = "wrong-type" if documented != "string" else 12345
+        mutated[last] = "wrong-type" if documented != "string" else 12345
     elif category == "enum":
-        target[last] = "__invalid_enum_value__"
+        mutated[last] = "__invalid_enum_value__"
     elif category == "boundary" and isinstance(change, dict):
         candidates = change.get("candidates") or []
         if candidates and isinstance(candidates[0], (int, float)):
-            target[last] = candidates[0]
-    return fixture
+            mutated[last] = candidates[0]
+    for parent, key in reversed(steps):
+        copied = list(parent) if isinstance(parent, list) else dict(parent)
+        copied[key] = mutated
+        mutated = copied
+    return mutated
 
 
 def _mutate_param(values, scenario):
@@ -294,6 +403,8 @@ def _describe(scenario):
         return f"{field} sent with wrong type (documented: {documented})"
     if category == "enum":
         allowed = change.get("allowed", []) if isinstance(change, dict) else []
+        if isinstance(allowed, list) and len(allowed) > 20:
+            allowed = allowed[:20] + [f"… ({len(allowed)} values)"]
         return f"{field} outside allowed values {allowed}"
     if category == "boundary":
         constraint = change.get("constraint", "") if isinstance(change, dict) else ""
@@ -378,6 +489,7 @@ def _build_rows(content=None, document_url=None, document_path=None,
     spec_hash = hashlib.sha256(
         text.encode("utf-8", "surrogatepass")).hexdigest()
     rows = []
+    schema_cache = {}
     for scenario in catalog["scenarios"]:
         key = (scenario["source"]["method"], scenario["source"]["path"])
         op = ops.get(key, {})
@@ -387,7 +499,8 @@ def _build_rows(content=None, document_url=None, document_path=None,
         category, location = scenario["category"], scenario["location"]
         if category in {"required", "optional", "type", "enum", "boundary"} \
                 and _pointer_parts(scenario["name"]):
-            fixture = _apply_mutation(copy.deepcopy(ctx["fixture"]), scenario)
+            # Copy-on-write: shares every subtree off the mutated path.
+            fixture = _apply_mutation(ctx["fixture"], scenario)
         else:
             fixture = ctx["fixture"]  # shared; never mutated after this
         params = dict(ctx["params"])
@@ -419,7 +532,11 @@ def _build_rows(content=None, document_url=None, document_path=None,
             "requires_auth": ctx["requires_auth"],
             "expected_status": status, "status_basis": basis,
             "approved": False,
-            "response_schema": (scenario["change"].get("schema")
+            # Trimmed at row creation so generated features and the
+            # review sidecar never embed an unbounded expanded schema.
+            "response_schema": (trim_response_schema(
+                                    scenario["change"].get("schema"),
+                                    schema_cache)
                                 if category == "schema"
                                 and _is_json_schema(scenario) else None),
             "_known": known,
@@ -497,7 +614,9 @@ def _step_for_row(row, base, status):
         if row.get(field):
             step[field] = row[field]
     if row.get("response_schema") is not None:
-        step["response_schema"] = row["response_schema"]
+        # Rows built by _build_rows are already trimmed; this also
+        # bounds schemas from older review sidecars.
+        step["response_schema"] = trim_response_schema(row["response_schema"])
     return step
 
 
@@ -586,29 +705,41 @@ def create_review_sheet(workspace, content=None, name="restbehave-review",
     groups = OrderedDict()
     for row in rows:
         groups.setdefault((row["method"], row["path"]), []).append(row)
-    for (method, path), group in groups.items():
-        lines += [f"## {method} {path} ({len(group)} scenarios)", "",
-                  "| Approve | ID | Category | Scenario | Fixture | Expected status |",
-                  "|---|---|---|---|---|---|"]
-        for row in group:
-            shown = row["fixture"] if row["fixture"] is not None else \
-                row.get("form_fields") or row.get("params")
-            fixture = ("`" + json.dumps(sanitise(shown), separators=(",", ":"))
-                       .replace("|", "\\|") + "`") if shown is not None else "—"
-            if row["expected_status"] is None:
-                status = "— decide —"
-            else:
-                status = f"{row['expected_status']} ({row['status_basis']})"
-            lines.append(f"| [ ] | {row['id']} | {row['category']} | "
-                         f"{row['description']} | {fixture} | {status} |")
-        lines.append("")
     sidecar = {"title": title, "spec_sha256": spec_hash,
                "base_url": base_url, "straightforward": len(known),
                "rows": rows}
     md_path.parent.mkdir(parents=True, exist_ok=True)
-    md_path.write_text(sanitise("\n".join(lines)), encoding="utf-8")
-    json_path.write_text(json.dumps(sanitise(sidecar), indent=2),
-                         encoding="utf-8")
+    # Stream both files: a large spec yields tens of thousands of
+    # rows, and joining/dumping them into one string first duplicates
+    # every shared fixture in memory at once.
+    with md_path.open("w", encoding="utf-8") as stream:
+        stream.write(sanitise("\n".join(lines)) + "\n")
+        for (method, path), group in groups.items():
+            stream.write(sanitise(
+                f"## {method} {path} ({len(group)} scenarios)\n\n"
+                "| Approve | ID | Category | Scenario | Fixture | "
+                "Expected status |\n|---|---|---|---|---|---|\n"))
+            for row in group:
+                shown = row["fixture"] if row["fixture"] is not None else \
+                    row.get("form_fields") or row.get("params")
+                if shown is None:
+                    fixture = "—"
+                elif _serialised_size(shown, cap=2000) > 2000:
+                    fixture = "`<large fixture; see JSON sidecar>`"
+                else:
+                    fixture = ("`" + json.dumps(
+                        sanitise(shown), separators=(",", ":"))
+                        .replace("|", "\\|") + "`")
+                if row["expected_status"] is None:
+                    status = "— decide —"
+                else:
+                    status = f"{row['expected_status']} ({row['status_basis']})"
+                stream.write(sanitise(
+                    f"| [ ] | {row['id']} | {row['category']} | "
+                    f"{row['description']} | {fixture} | {status} |\n"))
+            stream.write("\n")
+    with json_path.open("w", encoding="utf-8") as stream:
+        json.dump(sanitise(sidecar), stream, indent=2)
     return {"created": [md_rel, json_rel], "scenarios": len(rows),
             "counts": dict(counts), "straightforward": len(known),
             "requires_auth": sum(1 for row in rows

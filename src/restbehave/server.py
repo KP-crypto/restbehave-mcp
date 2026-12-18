@@ -200,24 +200,36 @@ from .openapi import inspect_document, sanitise
 @mcp.tool()
 def inspect_api_document(content: str | None = None,
                          document_url: str | None = None,
-                         document_path: str | None = None) -> dict:
+                         document_path: str | None = None,
+                         detail: str = "summary") -> dict:
     """Inventory an OpenAPI 3.x or Swagger 2.0 document (JSON/YAML).
 
     Provide exactly one of content, document_url or document_path.
     Returns title, operation_count, methods, operations and issues;
-    unresolved external $refs explain what base they need."""
-    return sanitise(inspect_document(content, document_url, document_path))
+    unresolved external $refs explain what base they need.
+    detail="summary" (default) lists each operation's method, path,
+    parameters, status codes and media types without expanded
+    schemas, keeping large specs a bounded response; detail="full"
+    returns the complete inventory including resolved schemas, which
+    can be tens of megabytes for a large specification."""
+    return sanitise(inspect_document(content, document_url, document_path,
+                                     detail=detail))
 
 from .planning import plan_document
 
 @mcp.tool()
 def plan_api_document(content: str | None = None,
                       document_url: str | None = None,
-                      document_path: str | None = None) -> dict:
+                      document_path: str | None = None,
+                      detail: str = "summary") -> dict:
     """Build a deterministic review-only scenario catalog from OpenAPI
     or Swagger. Provide exactly one of content, document_url or
-    document_path."""
-    return sanitise(plan_document(content, document_url, document_path))
+    document_path. detail="summary" (default) gives each scenario
+    without embedded full schemas (schema scenarios carry a shallow
+    schema_summary), keeping large specs bounded; detail="full"
+    returns the complete catalog including full schemas."""
+    return sanitise(plan_document(content, document_url, document_path,
+                                  detail=detail))
 
 
 from .plans import run_dataset

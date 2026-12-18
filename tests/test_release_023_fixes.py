@@ -111,7 +111,8 @@ def test_document_url_fetch_and_relative_external_ref():
             patch("restbehave.http.APIClient",
                   lambda: _fake_client(pages, calls)):
         result = inspect_document(
-            document_url="https://specs.example.com/api/root.json")
+            document_url="https://specs.example.com/api/root.json",
+            detail="full")
     assert result["operation_count"] == 1
     assert result["issues"] == []
     schema = result["operations"][0]["responses"]["200"]["content"][
@@ -613,7 +614,7 @@ RECURSIVE_DOC = doc(
 
 
 def test_self_referencing_schema_inspect_and_plan():
-    result = inspect_document(RECURSIVE_DOC)
+    result = inspect_document(RECURSIVE_DOC, detail="full")
     assert result["operation_count"] == 2
     assert any("truncated to permissive placeholders" in issue
                for issue in result["issues"])
@@ -675,7 +676,7 @@ def test_mutually_recursive_and_deep_chain_schemas():
              "description": "ok",
              "content": media("#/components/schemas/S0")}}}}},
         components={"schemas": schemas})
-    result = inspect_document(content)
+    result = inspect_document(content, detail="full")
     assert result["operation_count"] == 2
     by_path = {op["path"]: op for op in result["operations"]}
     schema_a = by_path["/a"]["responses"]["200"]["content"][

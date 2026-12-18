@@ -208,7 +208,7 @@ def generate_catalog_features(workspace, items, catalog, spec_hash,
     root = Path(workspace).resolve()
     index = {item["id"]: item for item in catalog["scenarios"]}
     schema_cache = {}
-    files, invalid, seen_names = {}, [], set()
+    invalid, seen_names = [], set()
     steps_rel = "features/steps/detailed_api_steps.py"
     steps_path = workspace_path(root, steps_rel)
     if steps_path.exists() \
@@ -217,6 +217,13 @@ def generate_catalog_features(workspace, items, catalog, spec_hash,
                 "invalid": [{"id": item["scenario_id"],
                              "reason": "Existing generated file would be "
                                        "overwritten"} for item in items]}
+    # Write each feature as it is rendered instead of holding every
+    # feature text in one dict: a large spec generates thousands of
+    # features, and their combined text is the memory bound that
+    # matters. Layout/steps/requirements are scaffolded lazily on the
+    # first feature actually written, as before.
+    created, generated_count = [], 0
+    scaffolded = False
     for item in items:
         scenario_id, name, steps = (item["scenario_id"], item["name"],
                                     item["steps"])
@@ -226,23 +233,32 @@ def generate_catalog_features(workspace, items, catalog, spec_hash,
             if name in seen_names:
                 raise FileExistsError(
                     "Existing generated file would be overwritten")
+            relative = "features/" + name + ".feature"
+            path = workspace_path(root, relative)
+            if path.exists():
+                raise FileExistsError(
+                    "Existing generated file would be overwritten")
             generated = _feature_files(
                 name, steps, allow_mutations=allow_mutations,
                 trace=_trace(scenario, scenario_id, spec_hash),
                 schema_cache=schema_cache)
-            relative = "features/" + name + ".feature"
-            if workspace_path(root, relative).exists():
-                raise FileExistsError(
-                    "Existing generated file would be overwritten")
+            if not scaffolded:
+                created.extend(ensure_layout(root))
+                if not steps_path.exists():
+                    steps_path.parent.mkdir(parents=True, exist_ok=True)
+                    with steps_path.open("x", encoding="utf-8") as stream:
+                        stream.write(STEP_SOURCE)
+                    created.append(steps_rel)
+                scaffolded = True
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("x", encoding="utf-8") as stream:
+                stream.write(generated[relative])
             seen_names.add(name)
-            files[relative] = generated[relative]
+            created.append(relative)
+            generated_count += 1
         except (ValueError, FileExistsError) as exc:
             invalid.append({"id": scenario_id, "reason": str(exc)})
-    created = []
-    if files:
-        files[steps_rel] = STEP_SOURCE
-        created = _write_files(root, files)
-    return {"created": created,
-            "generated": len([c for c in created
-                              if c.endswith(".feature")]),
+    if scaffolded and ensure_requirements(root):
+        created.append("requirements.txt")
+    return {"created": created, "generated": generated_count,
             "invalid": invalid}

@@ -2,7 +2,7 @@
 
 **REST API testing and Python Behave BDD automation using natural-language prompts.**
 
-Version 0.2.3 | Author: Ketan Puranik | MIT License
+Version 0.2.4 | Author: Ketan Puranik | MIT License
 
 Generate and execute API tests from OpenAPI, Swagger or your own requirements. Use traditional Given/When/Then feature files, reusable Python steps, request chaining, datasets and JSON, HTML or Excel reports.
 
@@ -195,7 +195,7 @@ Select **Failure Analysis** from the Copilot agent dropdown. Provide sanitized e
 
 This agent analyzes evidence; it does not automatically change application code.
 
-## Supported platforms — version 0.2.3
+## Supported platforms — version 0.2.4
 
 | Platform | MCP server | Bundled custom agents |
 |---|---|---|
@@ -246,7 +246,9 @@ Every document tool (`inspect_api_document`, `plan_api_document`, `create_review
 - `document_url` — an http/https URL fetched by the server (size-capped while streaming, honouring `RESTBEHAVE_PROXY` / `RESTBEHAVE_TRUST_ENV` / `RESTBEHAVE_CA_BUNDLE` like API requests);
 - `document_path` — a local file path.
 
-Prefer `document_url` or `document_path` for large specifications and for **multi-file** specifications: external `$ref` values (for example `./paths/users.yaml#/get` or `../schemas.yaml#/User`) resolve relative to the URL or file, with caching and a limit of 50 external files. Local references are confined to the root document's directory tree. Inline `content` has no base, so external references in it are reported as one clear issue telling you to pass a URL or path instead of hundreds of cryptic failures. `inspect_api_document` returns a summary (`title`, `operation_count`, `methods`) alongside the operations and issues.
+Prefer `document_url` or `document_path` for large specifications and for **multi-file** specifications: external `$ref` values (for example `./paths/users.yaml#/get` or `../schemas.yaml#/User`) resolve relative to the URL or file. Files referenced from `paths` (and, transitively, from those files) are fetched in parallel with pooled connections, up to 5,000 external files and 64 MB in total; each file is individually capped at 20 MB, and URL files are cached for five minutes in the server process so inspect → plan → generate does not re-fetch a multi-file specification each time (the root document is always fetched fresh). YAML anchors and aliases are supported, with expansion and recursion guards. Local references are confined to the root document's directory tree. Inline `content` has no base, so external references in it are reported as one clear issue telling you to pass a URL or path instead of hundreds of cryptic failures.
+
+`inspect_api_document` and `plan_api_document` return a **summary by default** (`detail="summary"`): operations with method, path, parameters, status codes and media types, and scenarios without embedded schemas (schema scenarios carry a shallow `schema_summary`). Expanded schemas from a large specification repeat shared sub-schemas at every occurrence — tens of megabytes, enough to exhaust memory — so the full inventory/catalog is opt-in via `detail="full"` and should be used only when you really need every resolved schema. For the same reason, a response schema embedded in a generated feature file is capped at 64 KB serialised; a larger schema is reduced to a shallow schema asserting the top-level type, property names/types and required fields, marked `x-restbehave-schema-trimmed` in the feature.
 
 ## Straightforward scenarios run directly; review sheet adds the extra cases
 
@@ -292,7 +294,7 @@ Required parameters are shown first; optional parameters follow in parentheses.
 | generate_report | results (format) |
 | run_api_plan | steps (variables, dry_run, allow_mutations) |
 | run_api_dataset | steps, cases (dry_run, allow_mutations) |
-| inspect_api_document, plan_api_document | (content, document_url, document_path — exactly one) |
+| inspect_api_document, plan_api_document | (content, document_url, document_path — exactly one; detail=summary\|full) |
 | create_plan_feature | workspace, name, steps (variables, allow_mutations, cases) |
 | create_catalog_feature | workspace, scenario_id, name, steps (content/document_url/document_path, variables, allow_mutations) |
 | generate_straightforward_features | workspace (content/document_url/document_path, base_url, allow_mutations, auth_env, auth_type, auth_header, username_env) |

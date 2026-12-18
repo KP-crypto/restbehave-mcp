@@ -45,7 +45,7 @@ def test_reference_resolution():
         depth=61) == {"type":"string"}
 
 def test_inventory_catalog():
-    result = openapi.inspect_document(spec())
+    result = openapi.inspect_document(spec(), detail="full")
     assert [o["method"] for o in result["operations"]] == ["GET","POST","TRACE"]
     assert result["operations"][0]["responses"]["200"]["content"]["application/json"]["schema"] == {"type":"object"}
     assert any("unresolved" in x for x in result["issues"])
