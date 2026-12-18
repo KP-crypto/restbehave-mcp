@@ -35,10 +35,21 @@ def resolve_local(document: dict, value, stack=(), depth=0):
             raise ValueError("Only local JSON Pointer references are supported")
         if ref in stack:
             raise ValueError("Recursive references require manual review")
-        if len(value) != 1:
-            raise ValueError("Reference siblings require manual review")
         target = json_pointer(document, ref[1:])
-        return resolve_local(document, target, stack+(ref,), depth+1)
+        resolved = resolve_local(document, target, stack+(ref,), depth+1)
+        siblings = {k: v for k, v in value.items() if k != "$ref"}
+        if not siblings:
+            return resolved
+        # Real-world specs (e.g. Swagger Petstore) put harmless hints such
+        # as "xml" or "description" next to $ref. Merge them over the
+        # resolved target, as OpenAPI 3.1 defines, instead of rejecting
+        # the whole path.
+        if not isinstance(resolved, dict):
+            raise ValueError("Reference siblings require manual review")
+        merged = dict(resolved)
+        for key, sibling in siblings.items():
+            merged[key] = resolve_local(document, sibling, stack, depth+1)
+        return merged
     return {key: resolve_local(document, item, stack, depth+1)
             for key, item in value.items()}
 

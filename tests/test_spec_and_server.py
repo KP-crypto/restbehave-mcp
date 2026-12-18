@@ -156,3 +156,28 @@ def test_server_tools(tmp_path,monkeypatch):
     monkeypatch.setattr(server.mcp,"run",run)
     server.main()
     run.assert_called_once_with(transport="stdio")
+
+def test_ref_siblings_merge_like_petstore():
+    """Swagger Petstore puts an xml hint next to $ref; paths must resolve."""
+    from restbehave.openapi import inspect_document
+    document = {
+        "swagger": "2.0",
+        "info": {"title": "t", "version": "1"},
+        "paths": {"/pet": {"get": {
+            "operationId": "listPets",
+            "produces": ["application/json"],
+            "responses": {"200": {"description": "ok",
+                                  "schema": {"$ref": "#/definitions/Pet"}}},
+        }}},
+        "definitions": {
+            "Tag": {"type": "object", "properties": {"name": {"type": "string"}}},
+            "Pet": {"type": "object", "properties": {
+                "tags": {"type": "array", "items": {
+                    "xml": {"name": "tag"}, "$ref": "#/definitions/Tag"}},
+            }},
+        },
+    }
+    import json as _json
+    result = inspect_document(_json.dumps(document))
+    assert [op["operation_id"] for op in result["operations"]] == ["listPets"]
+    assert not any("unresolved" in issue for issue in result["issues"])
