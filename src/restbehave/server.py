@@ -167,11 +167,13 @@ from .execution import run_behave as execute_behave
 
 @mcp.tool()
 def run_behave(workspace: str, tags: str | None = None, dry_run: bool = True,
-               timeout: int = 120) -> dict:
-    """Run trusted Behave tests in an approved workspace; test code executes locally."""
+               timeout: int = 120, allow_mutations: bool | None = None) -> dict:
+    """Run trusted Behave tests in an approved workspace; test code executes locally.
+    Set allow_mutations=true (after user approval) to enable POST/PUT/PATCH/DELETE
+    for this run instead of editing RESTBEHAVE_ALLOW_MUTATIONS in .env."""
     root = approved_workspace(workspace)
     check_feature_tree(root)
-    return execute_behave(str(root), tags, dry_run, timeout)
+    return execute_behave(str(root), tags, dry_run, timeout, allow_mutations)
 
 from .reporting import render_report as render_test_report
 
@@ -244,14 +246,16 @@ def create_catalog_feature(workspace: str, content: str, scenario_id: str,
 
 from .review import create_review_sheet as _create_review_sheet
 from .review import generate_from_review_sheet as _generate_from_review_sheet
+from .review import generate_straightforward_features as _generate_straightforward
 
 @mcp.tool()
 def create_review_sheet(workspace: str, content: str,
                         name: str = "restbehave-review",
                         overwrite: bool = False) -> dict:
-    """Write review/<name>.md + .json from an OpenAPI/Swagger document.
-    Positive rows are pre-ticked; negative expected statuses are labelled
-    proposals for the user to approve in the Markdown checkboxes.
+    """Write review/<name>.md + .json for unknown-outcome scenarios only.
+    Straightforward scenarios (positive, JSON schema) are excluded — use
+    generate_straightforward_features for those. Proposed statuses are
+    labelled proposals for the user to approve in the Markdown checkboxes.
     Never overwrites an existing sheet unless overwrite=True."""
     return _create_review_sheet(str(approved_workspace(workspace)), content,
                                 name, overwrite)
@@ -266,6 +270,19 @@ def generate_from_review_sheet(workspace: str, content: str,
     the spec hash must match the supplied document."""
     return _generate_from_review_sheet(str(approved_workspace(workspace)),
                                        content, sheet, allow_mutations, base_url)
+
+
+@mcp.tool()
+def generate_straightforward_features(workspace: str, content: str,
+                                      base_url: str | None = None,
+                                      allow_mutations: bool = False) -> dict:
+    """Generate Behave features for straightforward scenarios directly.
+    Positive and application/json schema scenarios declare their expected
+    outcome in the specification, so no review sheet is needed; the user
+    decides afterwards whether to keep the generated features.
+    Mutations require allow_mutations=True and operator opt-in at runtime."""
+    return _generate_straightforward(str(approved_workspace(workspace)),
+                                     content, base_url, allow_mutations)
 
 
 def main():

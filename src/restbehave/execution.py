@@ -1,6 +1,7 @@
 """Execute trusted Behave suites and collect minimal scenario outcomes."""
 
 import json
+import os
 # Required to execute trusted local Behave suites, not arbitrary shell commands.
 import subprocess  # nosec B404
 import sys
@@ -35,7 +36,7 @@ def collect_results(document: Any) -> list[dict[str, str]]:
     return rows
 
 
-def run_behave(workspace, tags=None, dry_run=False, timeout=120):
+def run_behave(workspace, tags=None, dry_run=False, timeout=120, allow_mutations=None):
     """Run Behave and return report-ready outcomes for non-dry runs."""
     root = Path(workspace).resolve()
     if not (root / "features").is_dir():
@@ -54,8 +55,14 @@ def run_behave(workspace, tags=None, dry_run=False, timeout=120):
         try:
             # Fixed interpreter/module and argument vector; tags are a single
             # argument, not shell code. The approved workspace must be trusted.
+            env = dict(os.environ)
+            if allow_mutations is not None:
+                if type(allow_mutations) is not bool:
+                    raise ValueError("allow_mutations must be true or false")
+                env["RESTBEHAVE_ALLOW_MUTATIONS"] = "1" if allow_mutations else "0"
             result = subprocess.run(command, cwd=root, capture_output=True,  # nosec B603
-                                    text=True, timeout=timeout, check=False, shell=False)
+                                    text=True, timeout=timeout, check=False, shell=False,
+                                    env=env)
         except subprocess.TimeoutExpired:
             return {"passed": False, "timed_out": True, "exit_code": None,
                     "results": [], "results_complete": False}

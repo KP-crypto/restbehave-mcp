@@ -36,5 +36,5 @@ def authorize_target(method, url):
         allowed.add(origin(entry))
     if target not in allowed:
         raise PermissionError("Target origin is not authorized")
-    if method.upper() not in SAFE_METHODS and os.environ.get("RESTBEHAVE_ALLOW_MUTATIONS") != "1":
+    if method.upper() not in SAFE_METHODS and os.environ.get("RESTBEHAVE_ALLOW_MUTATIONS", "").strip().lower() not in {"1", "true", "yes"}:
         raise PermissionError("HTTP mutations are disabled by operator policy")

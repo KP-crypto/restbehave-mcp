@@ -1,8 +1,10 @@
-"""Review sheet: turn the scenario catalog into a document users approve.
+"""Split catalog: straightforward scenarios run directly; review the rest.
 
-Markdown checkboxes are the source of truth for approval; the JSON
-sidecar holds fixtures, proposed statuses and the spec hash. Proposed
-negative statuses are labelled proposals, never invented facts.
+Known-outcome scenarios (positive, and application/json schema) have
+their expected result declared in the specification, so the framework
+generates them directly. Only unknown-outcome scenarios go in the
+review sheet, where Markdown checkboxes are the source of truth for
+approval and proposed statuses are labelled proposals, never facts.
 """
 import copy
 import hashlib
@@ -179,8 +181,123 @@ def _base_url(inventory, doc):
     return None
 
 
+def _known_outcome(scenario):
+    """Outcome declared in the spec: positive and schema scenarios.
+
+    Schema scenarios never go in the review sheet: the spec declares
+    both the status and the response shape, so there is nothing for a
+    reviewer to decide.
+    """
+    return scenario["category"] in ("positive", "schema")
+
+
+def _is_json_schema(scenario):
+    if scenario["category"] != "schema" or not isinstance(scenario["change"], dict):
+        return False
+    mime = scenario["change"].get("media_type", "")
+    return mime.split(";")[0].strip().lower() == "application/json"
+
+
+def _build_rows(content):
+    """Return (title, spec_hash, base_url, known_rows, review_rows)."""
+    doc = parse_document(content)
+    inventory = inspect_document(content)
+    catalog = plan_document(content)
+    ops = {(op["method"], op["path"]): op for op in inventory["operations"]}
+    title = doc.get("info", {}).get("title", "API")
+    spec_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    known, review = [], []
+    for scenario in catalog["scenarios"]:
+        op = ops.get((scenario["source"]["method"], scenario["source"]["path"]), {})
+        body_type, schema = _request_schema(op)
+        fixture = _apply_mutation(copy.deepcopy(_example(schema)), scenario) \
+            if schema else None
+        status, basis = _proposed_status(scenario, op)
+        row = {
+            "id": scenario["id"], "method": scenario["source"]["method"],
+            "path": scenario["source"]["path"],
+            "operation_id": scenario["source"].get("operation_id"),
+            "category": scenario["category"],
+            "description": _describe(scenario),
+            "body_type": body_type, "fixture": fixture,
+            "expected_status": status, "status_basis": basis,
+            "approved": False,
+            "response_schema": (scenario["change"].get("schema")
+                                if scenario["category"] == "schema"
+                                and isinstance(scenario["change"], dict) else None),
+        }
+        if scenario["category"] == "schema" and not _is_json_schema(scenario):
+            # Duplicate declaration of the same response in another media
+            # type (text/plain, text/json, ...). The JSON schema scenario
+            # for this operation covers it; never send schema to review.
+            row["response_schema"] = None
+            row["duplicate_media"] = True
+        (known if _known_outcome(scenario) else review).append(row)
+    # Keep one schema scenario per operation+status, preferring JSON.
+    seen, deduped = {}, []
+    for row in known:
+        if row["category"] != "schema":
+            deduped.append(row)
+            continue
+        key = (row["method"], row["path"], row["expected_status"])
+        existing = seen.get(key)
+        if existing is None:
+            seen[key] = row
+            deduped.append(row)
+        elif existing.get("duplicate_media") and not row.get("duplicate_media"):
+            deduped[deduped.index(existing)] = row
+            seen[key] = row
+    return title, spec_hash, _base_url(inventory, doc), deduped, review
+
+
+def _step_for_row(row, base, status):
+    url = base + re.sub(r"\{[^}]+\}", "1", row["path"])
+    step = {"name": f"{row['method']} {row['path']}", "method": row["method"],
+            "url": url, "expected_status": status, "assertions": {}}
+    if row["method"] in {"POST", "PUT", "PATCH"} and row.get("fixture") is not None:
+        if row["body_type"] in {"form", "multipart"}:
+            step["body_type"] = row["body_type"]
+            step["form_fields"] = {k: v for k, v in row["fixture"].items()
+                                   if isinstance(v, (str, int, float, bool))}
+        elif row["body_type"] == "xml":
+            step["body_type"] = "xml"
+            step["body"] = row["fixture"] if isinstance(row["fixture"], str) \
+                else json.dumps(row["fixture"])
+        else:
+            step["body"] = row["fixture"]
+    if row.get("response_schema"):
+        step["response_schema"] = row["response_schema"]
+    return step
+
+
+def generate_straightforward_features(workspace, content, base_url=None,
+                                      allow_mutations=False):
+    """Generate features for known-outcome scenarios; no review needed."""
+    from .plan_features import generate_catalog_feature
+
+    root = Path(workspace).resolve()
+    _title, _hash, spec_base, known, _review = _build_rows(content)
+    base = (base_url or spec_base or "").rstrip("/")
+    if known and not base.startswith(("http://", "https://")):
+        raise ValueError("base_url is required when the spec declares no server")
+    created, invalid = [], []
+    for row in known:
+        name = "auto_" + row["id"].lower().replace("-", "_")
+        try:
+            result = generate_catalog_feature(
+                str(root), content, row["id"], name,
+                [_step_for_row(row, base, row["expected_status"])],
+                allow_mutations=allow_mutations)
+            created.extend(result["created"])
+        except (ValueError, FileExistsError) as exc:
+            invalid.append({"id": row["id"], "reason": str(exc)})
+    return {"created": created,
+            "generated": len([c for c in created if c.endswith(".feature")]),
+            "invalid": invalid, "base_url": base or None}
+
+
 def create_review_sheet(workspace, content, name="restbehave-review", overwrite=False):
-    """Write review/<name>.md + .json from a specification. No execution."""
+    """Write review/<name>.md + .json for unknown-outcome scenarios only."""
     if not isinstance(name, str) or not _NAME.fullmatch(name):
         raise ValueError("Use a simple sheet name")
     root = Path(workspace).resolve()
@@ -190,40 +307,21 @@ def create_review_sheet(workspace, content, name="restbehave-review", overwrite=
         raise FileExistsError(
             "Review sheet already exists; it may contain approvals. "
             "Pass overwrite=true to replace it.")
-    doc = parse_document(content)
-    inventory = inspect_document(content)
-    catalog = plan_document(content)
-    ops = {(op["method"], op["path"]): op for op in inventory["operations"]}
-    title = doc.get("info", {}).get("title", "API")
-    spec_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-    rows = []
-    for scenario in catalog["scenarios"]:
-        op = ops.get((scenario["source"]["method"], scenario["source"]["path"]), {})
-        body_type, schema = _request_schema(op)
-        fixture = _apply_mutation(copy.deepcopy(_example(schema)), scenario) \
-            if schema else None
-        status, basis = _proposed_status(scenario, op)
-        rows.append({
-            "id": scenario["id"], "method": scenario["source"]["method"],
-            "path": scenario["source"]["path"],
-            "operation_id": scenario["source"].get("operation_id"),
-            "category": scenario["category"],
-            "description": _describe(scenario),
-            "body_type": body_type, "fixture": fixture,
-            "expected_status": status, "status_basis": basis,
-            "approved": scenario["category"] == "positive",
-            "response_schema": (scenario["change"].get("schema")
-                                if scenario["category"] == "schema"
-                                and isinstance(scenario["change"], dict) else None),
-        })
+    title, spec_hash, base_url, known, rows = _build_rows(content)
     counts = Counter(row["category"] for row in rows)
     lines = [f"# RESTBehave review — {title}", "",
-             f"Spec SHA-256: `{spec_hash[:16]}…` · Scenarios: {len(rows)}", "",
+             f"Spec SHA-256: `{spec_hash[:16]}…` · Review scenarios: {len(rows)} · Straightforward (generated directly, not listed): {len(known)}", "",
              "## Summary", "", "| Category | Count |", "|---|---:|"]
     lines += [f"| {k} | {v} |" for k, v in counts.most_common()]
     lines += ["", "## How to review", "",
-              "Tick **Approve** on rows you want generated, or approve whole groups:",
-              "", "Add a line like this anywhere outside a code block:", "", "```", "approve: positive, required=400, type=400", "```", "",
+              "All test cases declared in the OpenAPI/Swagger document (positive",
+              "and schema scenarios) have already been written into the feature",
+              "files by the framework — they are not listed here. This sheet",
+              "contains only extra boundary and negative test cases. If you want",
+              "any of them covered, tick **Approve** and confirm or update the",
+              "expected result; approved rows will also be included in the",
+              "feature files. You can also approve whole groups:",
+              "", "Add a line like this anywhere outside a code block:", "", "```", "approve: required=400, type=400", "```", "",
               "Statuses marked *(proposed)* are suggestions only — change any you "
               "disagree with in the JSON sidecar. Rows marked *— decide —* need a "
               "status in the sidecar before they can run.", ""]
@@ -235,7 +333,7 @@ def create_review_sheet(workspace, content, name="restbehave-review", overwrite=
                   "| Approve | ID | Category | Scenario | Fixture | Expected status |",
                   "|---|---|---|---|---|---|"]
         for row in group:
-            tick = "[x]" if row["approved"] else "[ ]"
+            tick = "[ ]"
             fixture = ("`" + json.dumps(row["fixture"], separators=(",", ":"))
                        .replace("|", "\\|") + "`") if row["fixture"] is not None else "—"
             if row["expected_status"] is None:
@@ -246,12 +344,13 @@ def create_review_sheet(workspace, content, name="restbehave-review", overwrite=
                          f"{row['description']} | {fixture} | {status} |")
         lines.append("")
     sidecar = {"title": title, "spec_sha256": spec_hash,
-               "base_url": _base_url(inventory, doc), "rows": rows}
+               "base_url": base_url, "rows": rows}
     md_path.parent.mkdir(parents=True, exist_ok=True)
     md_path.write_text("\n".join(lines), encoding="utf-8")
     json_path.write_text(json.dumps(sidecar, indent=2), encoding="utf-8")
     return {"created": [md_rel, json_rel], "scenarios": len(rows),
-            "counts": dict(counts), "base_url": sidecar["base_url"]}
+            "counts": dict(counts), "straightforward": len(known),
+            "base_url": sidecar["base_url"]}
 
 
 def _approved_ids(markdown):
@@ -328,22 +427,7 @@ def generate_from_review_sheet(workspace, content,
         if status is None:
             invalid.append({"id": row["id"], "reason": "no expected status"})
             continue
-        url = base + re.sub(r"\{[^}]+\}", "1", row["path"])
-        step = {"name": f"{row['method']} {row['path']}", "method": row["method"],
-                "url": url, "expected_status": status, "assertions": {}}
-        if row["method"] in {"POST", "PUT", "PATCH"} and row.get("fixture") is not None:
-            if row["body_type"] in {"form", "multipart"}:
-                step["body_type"] = row["body_type"]
-                step["form_fields"] = {k: v for k, v in row["fixture"].items()
-                                       if isinstance(v, (str, int, float, bool))}
-            elif row["body_type"] == "xml":
-                step["body_type"] = "xml"
-                step["body"] = row["fixture"] if isinstance(row["fixture"], str) \
-                    else json.dumps(row["fixture"])
-            else:
-                step["body"] = row["fixture"]
-        if row.get("response_schema"):
-            step["response_schema"] = row["response_schema"]
+        step = _step_for_row(row, base, status)
         name = "review_" + row["id"].lower().replace("-", "_")
         try:
             result = generate_catalog_feature(

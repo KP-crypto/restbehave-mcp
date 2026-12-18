@@ -7,7 +7,8 @@ import pytest
 from restbehave import http, server
 from restbehave.media import classify_media_type
 from restbehave.openapi import inspect_document
-from restbehave.review import create_review_sheet, generate_from_review_sheet
+from restbehave.review import (create_review_sheet, generate_from_review_sheet,
+                             generate_straightforward_features)
 from restbehave.xmlutil import parse_xml, xml_value
 
 SMALL_DOC = json.dumps({
@@ -154,10 +155,12 @@ def test_openapi_media_issues():
 def test_review_sheet_creation_and_overwrite_refusal(tmp_path):
     result = create_review_sheet(str(tmp_path), SMALL_DOC)
     assert result["scenarios"] > 0
-    assert result["counts"]["positive"] == 3
+    assert "positive" not in result["counts"]  # straightforward excluded
+    assert result["straightforward"] == 3
     assert result["base_url"] == "https://api.example.com"
     markdown = (tmp_path / "review/restbehave-review.md").read_text()
-    assert "| [x] |" in markdown
+    assert "| [x] |" not in markdown  # nothing pre-ticked
+    assert "| positive |" not in markdown
     assert "Missing required field: title" in markdown
     assert "400 (proposed)" in markdown
     sidecar = json.loads((tmp_path / "review/restbehave-review.json").read_text())
@@ -176,7 +179,7 @@ def test_generate_only_approved(tmp_path):
     md.write_text(md.read_text() + "\napprove: required=400\n")
     result = generate_from_review_sheet(str(tmp_path), SMALL_DOC,
                                         allow_mutations=True)
-    assert result["generated"] >= 3
+    assert result["generated"] >= 1
     assert result["skipped"] > 0
     features = list((tmp_path / "features").glob("review_*.feature"))
     assert len(features) == result["generated"]
@@ -195,4 +198,37 @@ def test_review_example_line_is_not_an_approval(tmp_path):
     md = (tmp_path / "review" / "restbehave-review.md").read_text()
     approved, groups = _approved_ids(md)
     assert groups == []
-    assert approved  # positives pre-ticked only
+    assert approved == set()  # nothing pre-ticked
+
+
+def test_straightforward_split(tmp_path):
+    doc = json.loads(SMALL_DOC)
+    doc["paths"]["/books"]["get"]["responses"]["200"]["content"] = {
+        "application/json": {"schema": {"type": "array",
+                                         "items": {"type": "object"}}},
+        "text/plain": {"schema": {"type": "string"}}}
+    content = json.dumps(doc)
+    sheet = create_review_sheet(str(tmp_path), content)
+    md = (tmp_path / "review" / "restbehave-review.md").read_text()
+    # No schema in review at all: JSON schema straightforward, text/plain
+    # duplicate dropped. 3 positive + 1 schema.
+    assert sheet["straightforward"] == 4
+    schema_rows = [line for line in md.splitlines() if "| schema |" in line and "SC-" in line]
+    assert schema_rows == []
+    result = generate_straightforward_features(
+        str(tmp_path), content, allow_mutations=True)
+    assert result["generated"] == 4
+    assert result["invalid"] == []
+    features = sorted(p.name for p in (tmp_path / "features").glob("auto_*.feature"))
+    assert len(features) == 4
+
+
+def test_mutation_flag_accepts_true(monkeypatch):
+    from restbehave.authorization import authorize_target
+    monkeypatch.setenv("RESTBEHAVE_ALLOWED_ORIGINS", "https://api.example.com")
+    for value in ("1", "true", "yes", "TRUE"):
+        monkeypatch.setenv("RESTBEHAVE_ALLOW_MUTATIONS", value)
+        authorize_target("POST", "https://api.example.com/items")
+    monkeypatch.setenv("RESTBEHAVE_ALLOW_MUTATIONS", "0")
+    with pytest.raises(PermissionError):
+        authorize_target("DELETE", "https://api.example.com/items/1")
