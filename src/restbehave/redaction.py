@@ -23,4 +23,7 @@ def redact_response(response):
         "body_format": response.get("body_format", "json"),
         "body": "[UNSTRUCTURED BODY OMITTED]" if isinstance(response["body"], str)
                 else clean(response["body"]),
+        # Raw XML/text is unstructured: never echo it across the boundary.
+        **({"body_text": "[UNSTRUCTURED BODY OMITTED]"}
+           if "body_text" in response else {}),
     }

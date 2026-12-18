@@ -58,7 +58,7 @@ def test_swagger():
         "responses":{"201":{"schema":{"type":"object"}}}}}}})
     inventory = openapi.inspect_document(doc)
     assert inventory["swagger_host"]=="example.test"
-    assert any("formData" in x for x in inventory["issues"])
+    assert inventory["operations"][0]["form_data_parameters"] == ["file"]
     assert any(r["category"]=="schema" and r["expected_status"]==201 for r in planning.plan_document(doc)["scenarios"])
 
 @pytest.mark.parametrize("schema,key,expected",[

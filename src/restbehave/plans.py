@@ -37,7 +37,7 @@ def _references(value):
 
 def _preflight_step(step, state, available):
     """Check known inputs before any request; defer response-derived values."""
-    dynamic_fields = ("url", "headers", "params", "body", "timeout", "assertions")
+    dynamic_fields = ("url", "headers", "params", "body", "timeout", "assertions", "form_fields", "files")
     for field in dynamic_fields:
         if _references(step.get(field)) - available:
             raise ValueError("Plan references an undefined or forward variable")
@@ -58,6 +58,7 @@ def _preflight_step(step, state, available):
         known("headers"), known("body"), step.get("auth_type", "none"),
         step.get("username_env"), step.get("secret_env"),
         step.get("auth_header", "Authorization"),
+        step.get("body_type", "json"), known("form_fields"), known("files"),
     )
 
 
@@ -73,7 +74,8 @@ def run_plan(steps, variables=None, dry_run=True, allow_mutations=False):
     schemas = {}
     allowed = {"name", "method", "url", "headers", "params", "body",
                "expected_status", "assertions", "extract", "response_schema", "auth_type",
-               "username_env", "secret_env", "auth_header", "timeout"}
+               "username_env", "secret_env", "auth_header", "timeout",
+               "body_type", "form_fields", "files"}
     for step in steps:
         if not isinstance(step, dict) or set(step) - allowed:
             raise ValueError("Invalid step fields")
@@ -118,8 +120,13 @@ def run_plan(steps, variables=None, dry_run=True, allow_mutations=False):
                         args[key] = step[key]
                 response = client.request(**args)
                 passed = response["status_code"] == step["expected_status"]
-                needs_json = bool(step.get("assertions") or step.get("extract") or name in schemas)
-                if needs_json and response.get("body_format", "json") != "json":
+                needs_structured = bool(step.get("assertions") or step.get("extract") or name in schemas)
+                if needs_structured and response.get("body_format", "json") not in {"json", "xml"}:
+                    rows.append({"name": name, "status": "failed",
+                                 "error_type": "ResponseBodyNotStructured",
+                                 "body_format": response["body_format"]})
+                    break
+                if name in schemas and response.get("body_format", "json") != "json":
                     rows.append({"name": name, "status": "failed",
                                  "error_type": "ResponseBodyNotJSON",
                                  "body_format": response["body_format"]})

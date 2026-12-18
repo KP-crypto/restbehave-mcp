@@ -19,9 +19,11 @@ if _low_level_server is not None and hasattr(_low_level_server, "version"):
 def _direct_request(method, url, headers=None, params=None, body=None,
                     auth_type="none", username_env=None, secret_env=None,
                     auth_header="Authorization", timeout=30,
-                    dry_run=True, allow_mutations=False):
+                    dry_run=True, allow_mutations=False, body_type="json",
+                    form_fields=None, files=None):
     method = validate_request_target(method, url, timeout)
-    validate_request_payload(headers, body, auth_type, username_env, secret_env, auth_header)
+    validate_request_payload(headers, body, auth_type, username_env, secret_env,
+                             auth_header, body_type, form_fields, files)
     if dry_run:
         return {"dry_run": True, "method": method,
                 "requires_mutation_approval": method not in SAFE_METHODS}
@@ -29,7 +31,8 @@ def _direct_request(method, url, headers=None, params=None, body=None,
         raise ValueError("Explicit mutation approval required")
     try:
         response = request(method, url, headers, params, body, auth_type,
-                           username_env, secret_env, auth_header, timeout)
+                           username_env, secret_env, auth_header, timeout,
+                           body_type, form_fields, files)
     except Exception as exc:
         return {"error_type": type(exc).__name__, "dry_run": False}
     return redact_response(response)
@@ -41,15 +44,20 @@ def send_request(method: str, url: str, headers: dict[str, str] | None = None,
                  auth_type: str = "none", username_env: str | None = None,
                  secret_env: str | None = None, auth_header: str = "Authorization",
                  timeout: float = 30, dry_run: bool = True,
-                 allow_mutations: bool = False) -> dict:
+                 allow_mutations: bool = False, body_type: str = "json",
+                 form_fields: dict[str, Any] | None = None,
+                 files: list[dict[str, Any]] | None = None) -> dict:
     """Preview an authorized REST request; set dry_run=False only after approval.
+    body_type: json (default), xml (incl. SOAP via Content-Type/SOAPAction
+    headers), text, form (form_fields), multipart (form_fields + files of
+    {field, filename, content, content_type}), or raw.
     Authentication secrets are read from environment variables only for live calls.
     Mutations also require allow_mutations=True and operator opt-in.
     Sensitive-looking response keys are redacted and unstructured bodies omitted.
     Other fields may still contain sensitive data; use approved test data only."""
     return _direct_request(method, url, headers, params, body, auth_type,
                            username_env, secret_env, auth_header, timeout,
-                           dry_run, allow_mutations)
+                           dry_run, allow_mutations, body_type, form_fields, files)
 
 
 @mcp.tool()
@@ -61,10 +69,15 @@ def get_request(url: str, headers: dict[str, str] | None = None,
 
 @mcp.tool()
 def post_request(url: str, body: Any = None, headers: dict[str, str] | None = None,
-                 dry_run: bool = True, allow_mutations: bool = False) -> dict:
-    """Preview POST; live mutation requires explicit approval."""
+                 dry_run: bool = True, allow_mutations: bool = False,
+                 body_type: str = "json",
+                 form_fields: dict[str, Any] | None = None,
+                 files: list[dict[str, Any]] | None = None) -> dict:
+    """Preview POST; live mutation requires explicit approval.
+    body_type json|xml|text|form|multipart|raw; see send_request."""
     return _direct_request("POST", url, headers, body=body, dry_run=dry_run,
-                           allow_mutations=allow_mutations)
+                           allow_mutations=allow_mutations, body_type=body_type,
+                           form_fields=form_fields, files=files)
 
 
 @mcp.tool()
@@ -109,6 +122,32 @@ def extract_response_value(body: Any, pointer: str) -> Any:
 def validate_json_schema(body: Any, schema: dict) -> dict:
     """Validate a response against a JSON schema."""
     return check_schema(body, schema)
+
+@mcp.tool()
+def validate_xml_value(body: Any, path: str, expected: Any) -> dict:
+    """Compare an XML value by path like /Envelope/Body/Price.
+    Body may be raw XML text or the parsed dict from an XML response.
+    Element text compares as string; use expected as string for text nodes."""
+    from .xmlutil import xml_value
+    actual = xml_value(body, path)
+    if isinstance(actual, dict) and set(actual) <= {"@attrs", "#text"}:
+        actual = actual.get("#text")
+    return check(actual, expected)
+
+@mcp.tool()
+def validate_text_value(body: str, contains: str | None = None,
+                        equals: str | None = None) -> dict:
+    """Check a text response body contains and/or equals expected text."""
+    if not isinstance(body, str):
+        raise ValueError("body must be text")
+    if contains is None and equals is None:
+        raise ValueError("Provide contains and/or equals")
+    passed = True
+    if contains is not None:
+        passed = contains in body and passed
+    if equals is not None:
+        passed = body == equals and passed
+    return {"passed": passed}
 
 from .bdd import initialize_framework as scaffold, create_scenario as generate
 from .workspace import approved_workspace, check_feature_tree
@@ -201,6 +240,32 @@ def create_catalog_feature(workspace: str, content: str, scenario_id: str,
     return generate_catalog_feature(str(approved_workspace(workspace)), content,
                                     scenario_id, name, steps, variables,
                                     allow_mutations)
+
+
+from .review import create_review_sheet as _create_review_sheet
+from .review import generate_from_review_sheet as _generate_from_review_sheet
+
+@mcp.tool()
+def create_review_sheet(workspace: str, content: str,
+                        name: str = "restbehave-review",
+                        overwrite: bool = False) -> dict:
+    """Write review/<name>.md + .json from an OpenAPI/Swagger document.
+    Positive rows are pre-ticked; negative expected statuses are labelled
+    proposals for the user to approve in the Markdown checkboxes.
+    Never overwrites an existing sheet unless overwrite=True."""
+    return _create_review_sheet(str(approved_workspace(workspace)), content,
+                                name, overwrite)
+
+@mcp.tool()
+def generate_from_review_sheet(workspace: str, content: str,
+                               sheet: str = "review/restbehave-review.json",
+                               allow_mutations: bool = False,
+                               base_url: str | None = None) -> dict:
+    """Generate Behave features only for rows approved in the review sheet.
+    Markdown checkboxes (plus group-approval lines) are the source of truth;
+    the spec hash must match the supplied document."""
+    return _generate_from_review_sheet(str(approved_workspace(workspace)),
+                                       content, sheet, allow_mutations, base_url)
 
 
 def main():

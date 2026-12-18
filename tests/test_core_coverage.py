@@ -51,7 +51,7 @@ def test_target_rejection(method, timeout):
         http.validate_request_target(method, URL, timeout)
 
 @pytest.mark.parametrize("auth", ["none","basic","bearer","api_key","custom"])
-@pytest.mark.parametrize("data,ctype,fmt,body", [(b'{"id":1}',"application/json","json",{"id":1}),(b"","application/json","empty",None),(b"<x/>","text/xml","unsupported",None),(b"{","application/json","invalid_json",None),(b"NaN","application/json","invalid_json",None)])
+@pytest.mark.parametrize("data,ctype,fmt,body", [(b'{"id":1}',"application/json","json",{"id":1}),(b"","application/json","empty",None),(b"<x/>","text/xml","xml",{"x":""}),(b"{","application/json","invalid_json",None),(b"NaN","application/json","invalid_json",None)])
 def test_http_response(monkeypatch, auth, data, ctype, fmt, body):
     session = MagicMock()
     response = session.request.return_value.__enter__.return_value
@@ -63,7 +63,10 @@ def test_http_response(monkeypatch, auth, data, ctype, fmt, body):
     monkeypatch.setenv("S","secret")
     monkeypatch.setenv("U","user")
     result = http.request("get", URL, auth_type=auth, secret_env="S", username_env="U", auth_header="X-Key")
-    assert result == {"status_code":200,"headers":{"Content-Type":ctype,"X-Test":"yes"},"body":body,"body_format":fmt,"elapsed_ms":12}
+    expected = {"status_code":200,"headers":{"Content-Type":ctype,"X-Test":"yes"},"body":body,"body_format":fmt,"elapsed_ms":12}
+    if fmt == "xml":
+        expected["body_text"] = data.decode()
+    assert result == expected
     args = session.request.call_args.kwargs
     assert args["allow_redirects"] is False and args["stream"] is True
     assert session.trust_env is False
@@ -151,7 +154,7 @@ def test_plan_execution(monkeypatch):
     request.return_value = {"status_code":500,"body":{}}
     assert [r["status"] for r in plans.run_plan(steps,dry_run=False)["results"]] == ["failed","skipped"]
     request.return_value = {"status_code":200,"body_format":"empty","body":None}
-    assert plans.run_plan(steps,dry_run=False)["results"][0]["error_type"] == "ResponseBodyNotJSON"
+    assert plans.run_plan(steps,dry_run=False)["results"][0]["error_type"] == "ResponseBodyNotStructured"
     request.side_effect = RuntimeError("secret")
     assert plans.run_plan(steps,dry_run=False)["results"][0]["error_type"] == "RuntimeError"
     with pytest.raises(ValueError):

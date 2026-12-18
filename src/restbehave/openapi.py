@@ -1,6 +1,6 @@
 """Load approved client-supplied OpenAPI or Swagger documents without network I/O."""
 import yaml
-from .media import is_json_media_type
+from .media import classify_media_type, is_supported_media_type
 from .validation import json_pointer
 
 def parse_document(content: str) -> dict:
@@ -58,7 +58,7 @@ def media_issues(operation):
     issues = []
     def inspect(label, values):
         for value in values:
-            if not is_json_media_type(value):
+            if not is_supported_media_type(value):
                 issues.append(f"{label}: unsupported media type {value}")
     inspect("request", operation["consumes"])
     inspect("response", operation["produces"])
@@ -69,8 +69,8 @@ def media_issues(operation):
         if isinstance(response, dict):
             inspect(f"response {status}", response.get("content", {}))
     for parameter in operation["parameters"]:
-        if parameter.get("in") == "formData":
-            issues.append("request: Swagger formData is unsupported")
+        # Swagger formData is supported via form/multipart body types;
+        # it is recorded on the operation, not flagged as an issue.
         inspect("parameter", parameter.get("content", {}))
     if operation["method"] == "TRACE":
         issues.append("TRACE is unsupported")
@@ -101,7 +101,10 @@ def inspect_document(content: str) -> dict:
             for param in item.get("parameters", []) + op.get("parameters", []):
                 if isinstance(param, dict) and "name" in param and "in" in param:
                     params[(param["in"], param["name"])] = param
+            form_params = [p["name"] for p in params.values()
+                           if isinstance(p, dict) and p.get("in") == "formData"]
             operations.append({"method": method.upper(), "path": path,
+                "form_data_parameters": form_params,
                 "operation_id": op.get("operationId"), "parameters": list(params.values()),
                 "request_body": op.get("requestBody"), "responses": op.get("responses", {}),
                 "security": op.get("security", doc.get("security", [])),

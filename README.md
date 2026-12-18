@@ -2,7 +2,7 @@
 
 **REST API testing and Python Behave BDD automation using natural-language prompts.**
 
-Version 0.1.5 | Author: Ketan Puranik | MIT License
+Version 0.2.1 | Author: Ketan Puranik | MIT License
 
 Generate and execute API tests from OpenAPI, Swagger or your own requirements. Use traditional Given/When/Then feature files, reusable Python steps, request chaining, datasets and JSON, HTML or Excel reports.
 
@@ -195,7 +195,7 @@ Select **Failure Analysis** from the Copilot agent dropdown. Provide sanitized e
 
 This agent analyzes evidence; it does not automatically change application code.
 
-## Supported platforms — version 0.1.5
+## Supported platforms — version 0.2.1
 
 | Platform | MCP server | Bundled custom agents |
 |---|---|---|
@@ -206,7 +206,45 @@ Custom agents are provided exclusively for GitHub Copilot in VS Code. The MCP se
 
 ## Scope and architecture
 
-The stdio MCP server exposes HTTP, validation, specification planning, Behave generation, execution and reporting tools. Generated Behave tests use the Python package independently of an LLM. JSON request and response payloads only; empty responses support status checks. XML/SOAP, multipart, file uploads, forms, raw text and Postman are unsupported. OpenAPI 3.x and Swagger 2.0 documents may be JSON or YAML.
+The stdio MCP server exposes 24 HTTP, validation, specification planning, review-sheet, Behave generation, execution and reporting tools. Generated Behave tests use the Python package independently of an LLM. Request and response payloads may be JSON, XML (including SOAP), raw text, URL-encoded forms, or multipart form data with file uploads; empty responses support status checks. OpenAPI 3.x and Swagger 2.0 documents may be JSON or YAML.
+
+## Media types: JSON, XML/SOAP, text, forms, uploads
+
+Every request tool and plan step accepts `body_type`: `json` (default), `xml`, `text`, `form`, `multipart`, or `raw`.
+
+- **JSON** — `body` is any JSON value; responses parse to `body` with `body_format: "json"`.
+- **XML / SOAP** — `body` is an XML string. For SOAP, pass `Content-Type: application/soap+xml` and a `SOAPAction` header yourself. XML responses parse to a nested dict (`body_format: "xml"`, raw text in `body_text`); namespaces are stripped to local names, repeated elements become lists, attributes sit under `@attrs`. DOCTYPE/ENTITY declarations are rejected (XXE-safe). Assert with JSON Pointer on the parsed dict or `validate_xml_value` with a path like `/Envelope/Body/Price`.
+- **Text** — `body` is a string; `text/*` responses return `body_format: "text"`. Check with `validate_text_value` (`contains` / `equals`).
+- **Form** — `body_type: "form"` with `form_fields` (scalar mapping), sent as `application/x-www-form-urlencoded`.
+- **Multipart upload** — `body_type: "multipart"` with `form_fields` plus `files`: a list of `{field, filename, content, content_type}` where `content` is text. Field names and filenames are validated; payloads are capped at 2 MB.
+
+SOAP example (direct request):
+
+```json
+{"method": "POST", "url": "https://api.example.com/soap",
+ "headers": {"Content-Type": "application/soap+xml", "SOAPAction": "urn:GetPrice"},
+ "body_type": "xml",
+ "body": "<soap:Envelope xmlns:soap=\"urn:x\"><soap:Body><GetPrice><Id>1</Id></GetPrice></soap:Body></soap:Envelope>",
+ "dry_run": false, "allow_mutations": true}
+```
+
+File upload example (plan step):
+
+```json
+{"name": "upload", "method": "POST", "url": "https://api.example.com/upload",
+ "body_type": "multipart", "form_fields": {"note": "hello"},
+ "files": [{"field": "file", "filename": "a.txt", "content": "hello",
+            "content_type": "text/plain"}],
+ "expected_status": 200}
+```
+
+## Review sheet: approve test cases in a file
+
+`plan_api_document` can generate hundreds of scenarios (FakeRESTAPI: 392), all `review_required` — negative expected statuses are never invented. Instead of reviewing in chat:
+
+1. Call `create_review_sheet` — writes `review/restbehave-review.md` + `.json`, grouped by operation with proposed fixtures and clearly labelled proposed statuses. Positive rows are pre-ticked.
+2. Tick approve boxes in the Markdown, or add a group line such as `approve: positive, required=400, type=400`.
+3. Call `generate_from_review_sheet` — Behave features are generated only for approved rows; skipped and invalid rows are reported. The spec hash must match, and an existing sheet is never overwritten without `overwrite=true`.
 
 ## Example prompts
 
@@ -221,14 +259,16 @@ Required parameters are shown first; optional parameters follow in parentheses.
 
 | Tool | Parameters |
 |---|---|
-| send_request | method, url (headers, params, body, auth_type, username_env, secret_env, auth_header, timeout, dry_run, allow_mutations) |
+| send_request | method, url (headers, params, body, auth_type, username_env, secret_env, auth_header, timeout, dry_run, allow_mutations, body_type, form_fields, files) |
 | get_request | url (headers, params, dry_run) |
-| post_request, put_request, patch_request | url (body, headers, dry_run, allow_mutations) |
+| post_request, put_request, patch_request | url (body, headers, dry_run, allow_mutations, body_type, form_fields, files) |
 | delete_request | url (headers, dry_run, allow_mutations) |
 | validate_status_code | actual, expected |
 | validate_json_value | body, pointer, expected |
 | extract_response_value | body, pointer |
 | validate_json_schema | body, schema |
+| validate_xml_value | body, path, expected |
+| validate_text_value | body (contains, equals) |
 | initialize_framework | workspace |
 | create_scenario | workspace, filename, feature, scenario, method, url, status, assertions |
 | run_behave | workspace (tags, dry_run, timeout) |
@@ -238,12 +278,14 @@ Required parameters are shown first; optional parameters follow in parentheses.
 | inspect_api_document, plan_api_document | content |
 | create_plan_feature | workspace, name, steps (variables, allow_mutations, cases) |
 | create_catalog_feature | workspace, content, scenario_id, name, steps (variables, allow_mutations) |
+| create_review_sheet | workspace, content (name, overwrite) |
+| generate_from_review_sheet | workspace, content (sheet, allow_mutations, base_url) |
 
 For example, validate_json_value with body {"id":1001}, pointer "/id", expected 1001 checks a numeric value. generate_report accepts explicit named test outcomes and renders JSON, HTML or base64 XLSX. Use non-sensitive names.
 
 ## Workflows
 
-Provide approved specification content to inspect_api_document and plan_api_document. Review the scenario catalog and supply explicit fixtures and expected statuses before create_catalog_feature. For custom requirements, ask the developer agent to construct a reviewed ordered plan, with explicit extraction mappings using JSON Pointer and variables for later steps. Use run_api_plan or run_api_dataset in dry-run mode first; datasets use independent variable mappings. Use create_plan_feature for standalone execution. Generated feature files contain executable Given/When/Then steps and reusable Python step definitions; no runtime JSON plan file is required. For a Scenario Outline, supply cases such as [{"name":"valid","variables":{"id":1001},"statuses":[200]}], with one status per step and no separate variables argument. Literal custom headers are supported by direct requests but are not persisted in generated detailed features. Do not infer missing assertions or authorize mutations implicitly.
+Provide approved specification content to inspect_api_document and plan_api_document, then create_review_sheet and approve rows in the sheet before generate_from_review_sheet (or supply explicit fixtures and expected statuses before create_catalog_feature). For custom requirements, ask the developer agent to construct a reviewed ordered plan, with explicit extraction mappings using JSON Pointer and variables for later steps. Use run_api_plan or run_api_dataset in dry-run mode first; datasets use independent variable mappings. Use create_plan_feature for standalone execution. Generated feature files contain executable Given/When/Then steps and reusable Python step definitions; no runtime JSON plan file is required. For a Scenario Outline, supply cases such as [{"name":"valid","variables":{"id":1001},"statuses":[200]}], with one status per step and no separate variables argument. Literal custom headers are supported by direct requests but are not persisted in generated detailed features. Do not infer missing assertions or authorize mutations implicitly.
 
 A simple generated feature:
 
