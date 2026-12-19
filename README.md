@@ -2,7 +2,7 @@
 
 **REST API testing and Python Behave BDD automation using natural-language prompts.**
 
-Version 0.2.5 | Author: Ketan Puranik | MIT License
+Version 0.3.0 | Author: Ketan Puranik | MIT License
 
 Generate and execute API tests from OpenAPI, Swagger or your own requirements. Use traditional Given/When/Then feature files, reusable Python steps, request chaining, datasets and JSON, HTML or Excel reports.
 
@@ -195,7 +195,7 @@ Select **Failure Analysis** from the Copilot agent dropdown. Provide sanitized e
 
 This agent analyzes evidence; it does not automatically change application code.
 
-## Supported platforms — version 0.2.5
+## Supported platforms — version 0.3.0
 
 | Platform | MCP server | Bundled custom agents |
 |---|---|---|
@@ -266,6 +266,63 @@ The review sheet also holds the **extra** test cases beyond the document — bou
 1. Call `create_review_sheet` — writes `review/restbehave-review.md` + `.json` containing only those extra scenarios, grouped by operation with proposed fixtures and clearly labelled proposed statuses.
 2. If you want any of them covered, tick the approve box and confirm or update the expected result (or add a group line such as `approve: required=400, type=400`).
 3. Call `generate_from_review_sheet` — approved rows are added to the feature files; skipped and invalid rows are reported. The spec hash must match, and an existing sheet is never overwritten without `overwrite=true`.
+
+## Optional: publish your API health on a Grafana dashboard
+
+Optionally, you can publish your API health — pass rate, run duration,
+slowest operations, status codes — on a Grafana dashboard, and this
+section explains how. Monitoring is **opt-in and off by default**: the
+installer writes no monitoring variables into `.vscode/mcp.json`,
+nothing is pushed anywhere, and no metrics file is generated unless you
+configure it yourself. Each user who wants a dashboard brings their own
+Grafana Cloud account; your runs only ever go to your own dashboard.
+
+When configured, after every non-dry-run `run_behave` RESTBehave pushes
+a Prometheus snapshot directly to Grafana Cloud over HTTPS (no node
+exporter or extra component needed) and also writes the same snapshot to
+`reports/metrics.prom` as a readable local record: scenario counts, pass
+ratio, run duration, and per-operation average/max latency and request
+counts by status code. Operation paths are templated
+(`/api/v1/Books/{id}`), and no bodies, headers or credentials are
+included. `generate_report` also accepts `format="prometheus"`.
+
+### What to change in the framework
+
+Assuming you already have a Grafana Cloud account, only these changes
+are needed in your workspace:
+
+1. Store your Grafana token (with the `metrics:write` scope) in an
+   environment variable on your machine, for example
+   `GRAFANA_CLOUD_TOKEN`. Never put the token itself in any file.
+2. Add these variables to the `env` block of `.vscode/mcp.json`
+   yourself — the installer deliberately does not write them. Use your
+   own remote-write URL and instance ID from your Grafana Cloud
+   Prometheus details, and only the token's variable *name*:
+
+   ```jsonc
+   "RESTBEHAVE_METRICS_API": "my-api",
+   "RESTBEHAVE_GRAFANA_REMOTE_WRITE_URL": "https://prometheus-prod-….grafana.net/api/prom/push",
+   "RESTBEHAVE_GRAFANA_INSTANCE_ID": "1234567",
+   "RESTBEHAVE_GRAFANA_TOKEN_ENV": "GRAFANA_CLOUD_TOKEN"
+   ```
+
+   `RESTBEHAVE_METRICS_API` labels this API on the dashboard; use a
+   different value per API you test.
+3. Restart the MCP server in VS Code and run your tests. A successful
+   push shows as `metrics_push: {attempted: true, ok: true}` in the
+   `run_behave` result.
+4. Import `docs/grafana-dashboard.json` in Grafana (Dashboards →
+   Import) and select your Prometheus datasource.
+
+To turn monitoring off, remove those variables and restart the server;
+nothing will be written or pushed.
+
+Nothing is written or pushed unless the remote-write URL is set, and a
+push failure is reported as a warning (`metrics_push`) — it never fails
+the test run. A dashboard can be shared publicly (Share → Public dashboard)
+so anyone with the link can view it; only do that for dashboards whose
+operation names you are happy for the world to see — for work APIs,
+keep it login-only.
 
 ## Example prompts
 

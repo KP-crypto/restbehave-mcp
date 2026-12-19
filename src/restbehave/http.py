@@ -3,6 +3,7 @@ import os
 from .authorization import authorize_target
 from .media import BODY_TYPES, DEFAULT_CONTENT_TYPES, classify_media_type, is_json_media_type
 from .xmlutil import parse_xml
+from .metrics import record_request
 import requests
 from requests.utils import check_header_validity, get_environ_proxies, should_bypass_proxies
 from urllib.parse import urlsplit
@@ -282,6 +283,7 @@ class APIClient:
                       "elapsed_ms": round(elapsed, 2)}
             if body_text is not None:
                 result["body_text"] = body_text
+            record_request(method, url, response.status_code, elapsed)
             return result
 
 

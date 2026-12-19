@@ -5,6 +5,7 @@ import os
 # Required to execute trusted local Behave suites, not arbitrary shell commands.
 import subprocess  # nosec B404
 import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -50,6 +51,7 @@ def run_behave(workspace, tags=None, dry_run=False, timeout=120, allow_mutations
         command.append("--dry-run")
     with TemporaryDirectory(prefix="restbehave-") as directory:
         output = Path(directory) / "results.json"
+        observations_file = Path(directory) / "observations.jsonl"
         command.extend(["--format", "pretty", "--outfile", "-",
                         "--format", "json", "--outfile", str(output), "features"])
         try:
@@ -67,12 +69,18 @@ def run_behave(workspace, tags=None, dry_run=False, timeout=120, allow_mutations
                     "0", "false", "no", "off"}
             env["RESTBEHAVE_ALLOW_MUTATIONS"] = (
                 "1" if allow_mutations and not explicit_off else "0")
+            if not dry_run:
+                # Generated steps record per-request observations here via
+                # the HTTP client; older step files simply record nothing.
+                env["RESTBEHAVE_METRICS_FILE"] = str(observations_file)
+            started = time.monotonic()
             result = subprocess.run(command, cwd=root, capture_output=True,  # nosec B603
                                     text=True, timeout=timeout, check=False, shell=False,
                                     env=env)
         except subprocess.TimeoutExpired:
             return {"passed": False, "timed_out": True, "exit_code": None,
                     "results": [], "results_complete": False}
+        duration = time.monotonic() - started
         rows = []
         complete = False
         if not dry_run:
@@ -83,7 +91,35 @@ def run_behave(workspace, tags=None, dry_run=False, timeout=120, allow_mutations
                 complete = bool(rows)
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
                 pass
-        return {"passed": result.returncode == 0, "timed_out": False,
-                "exit_code": result.returncode, "stdout": result.stdout[-20000:],
-                "stderr": result.stderr[-20000:], "results": rows,
-                "results_complete": complete}
+        outcome = {"passed": result.returncode == 0, "timed_out": False,
+                   "exit_code": result.returncode,
+                   "stdout": result.stdout[-20000:],
+                   "stderr": result.stderr[-20000:], "results": rows,
+                   "results_complete": complete}
+        if not dry_run:
+            outcome.update(_publish_metrics(
+                root, rows, observations_file, duration))
+        return outcome
+
+
+def _publish_metrics(root, rows, observations_file, duration):
+    """Push metrics to Grafana Cloud, only when the user configured it.
+
+    Monitoring is opt-in: without a remote-write URL nothing is written
+    or pushed, so a default install stays clean. Metrics problems are
+    warnings in the result, never run failures.
+    """
+    import os
+    if not os.environ.get("RESTBEHAVE_GRAFANA_REMOTE_WRITE_URL", "").strip():
+        return {"metrics_push": {"attempted": False, "ok": None}}
+    from .metrics import (build_snapshot, load_observations,
+                          push_remote_write, write_metrics_file)
+    try:
+        samples = build_snapshot(rows, load_observations(observations_file),
+                                 duration)
+        path = write_metrics_file(root, samples)
+        return {"metrics_file": str(path),
+                "metrics_push": push_remote_write(samples)}
+    except Exception as exc:
+        return {"metrics_push": {"attempted": False, "ok": False,
+                                 "error_type": type(exc).__name__}}

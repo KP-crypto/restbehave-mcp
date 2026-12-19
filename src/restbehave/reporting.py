@@ -34,8 +34,11 @@ def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def render_report(results: list[dict[str, Any]], format: str = "json") -> str:
-    """Return JSON, HTML or base64-encoded XLSX without filesystem writes."""
+    """Return JSON, HTML, Prometheus text or base64 XLSX; no filesystem writes."""
     report = summarize(results)
+    if format == "prometheus":
+        from .metrics import build_snapshot, render_prometheus
+        return render_prometheus(build_snapshot(results, [], 0.0))
     if format == "json":
         return json.dumps(report, ensure_ascii=False, indent=2)
     if format == "xlsx":
