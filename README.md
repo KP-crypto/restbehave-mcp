@@ -1,8 +1,10 @@
 # RESTBehave MCP
 
+<!-- mcp-name: io.github.KP-crypto/restbehave-mcp -->
+
 **REST API testing and Python Behave BDD automation using natural-language prompts.**
 
-Version 0.3.0 | Author: Ketan Puranik | MIT License
+Version 0.3.1 | Author: Ketan Puranik | MIT License
 
 Generate and execute API tests from OpenAPI, Swagger or your own requirements. Use traditional Given/When/Then feature files, reusable Python steps, request chaining, datasets and JSON, HTML or Excel reports.
 
@@ -195,7 +197,7 @@ Select **Failure Analysis** from the Copilot agent dropdown. Provide sanitized e
 
 This agent analyzes evidence; it does not automatically change application code.
 
-## Supported platforms — version 0.3.0
+## Supported platforms — version 0.3.1
 
 | Platform | MCP server | Bundled custom agents |
 |---|---|---|
